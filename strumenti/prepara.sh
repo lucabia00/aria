@@ -10,7 +10,7 @@ N=$(head -1 novita.txt)
 F=$da/monitor_aria.ino.bin
 B=$(stat -c %s "$F")
 [ "$B" -le 3145728 ] || { echo "Troppo grande: $B byte"; exit 1; }
-grep -q "@aria-espink36" "$F" || { echo "Manca la marca nel file"; exit 1; }
+python3 strumenti/controlla.py "$da" "$boot"
 mkdir -p "$a"
 cp sito/* "$a/"
 cp "$F" "$a/aria-$V.bin"

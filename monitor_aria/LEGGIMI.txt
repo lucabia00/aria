@@ -122,16 +122,14 @@ PRESSIONE: ogni ora lo SCD41 riceve la pressione dell'aria da Open-Meteo,
 perche' la CO2 letta cambia di circa l'1% ogni 10 hPa. Se manca da
 6 ore si usa quella tipica per l'altitudine.
 
-STATO: la versione precedente si e' compilata con le librerie vere il 24/12/2026.
-Questa ha cinque schermate invece di sette (Status e' nel menu) e aggiunge: avviso "Charge soon", percentuale nel simbolo della batteria
+STATO: questa versione ha cinque schermate invece di sette (Status e' nel menu) e aggiunge: avviso "Charge soon", percentuale nel simbolo della batteria
 (stimata mentre carica), numeri arrotondati, ora dell'ultimo aggiornamento,
 qualita' dell'aria esterna a parole (classi UBA per le polveri), ora consigliata
 per aprire in estate, menu dalla schermata principale, tocchi mai persi,
 calibrazione annullata se l'aria non e' esterna, riavvio automatico,
 sensore SHT45 per temperatura e umidita', aggiornamento da internet.
-E' provata solo al computer con librerie simulate.
-Premi Verifica prima di caricarla. Non e' ancora stata provata su una scheda.
-Se la compilazione da' un errore, copia il messaggio completo.
+GitHub la compila con le librerie vere a ogni modifica. Il comportamento
+e' stato provato solo in simulazione: non ancora su una scheda.
 
 CARATTERI: Inter e Inter Display, (c) The Inter Project Authors,
 licenza SIL Open Font License 1.1 (https://openfontlicense.org).
