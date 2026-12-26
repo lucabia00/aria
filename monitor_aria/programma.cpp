@@ -31,7 +31,7 @@
 #include "caratteri.h"
 #include "spento.h"
 
-#define VERSIONE "1.1"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
+#define VERSIONE "1.2"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
 
 // ---------- Collegamenti ----------
 constexpr int PIN_SDA = 42, PIN_SCL = 2;
@@ -51,7 +51,7 @@ WiFiClient rete;
 PubSubClient mqtt(rete);
 
 // ---------- Memoria che resta durante il sonno ----------
-constexpr uint32_t FIRMA = 0xA1A20010;
+constexpr uint32_t FIRMA = 0xA1A20011;
 constexpr int N_GIORNO = 288;             // 24 ore, un punto ogni 5 minuti
 constexpr int N_SETT = 168;               // 7 giorni, un punto ogni ora
 constexpr int PAGINE = 5, FONTI = 4;       // principale, temperatura, umidita', fuori, aria
@@ -61,11 +61,13 @@ constexpr int STATO = 5;                  // si apre dal menu, fuori dal giro de
 constexpr uint8_t SENZA_CLIMA = 255;     // vale anche per "ue": dato esterno mancante
 struct Punto { uint16_t co2; int16_t t10, te10; uint8_t ur, ue; };   // te10, ue = esterno
 struct Ora { uint16_t media, picco; int16_t t10, te10; uint8_t ur, ue; };
+constexpr int ORE = 48;                   // durata delle previsioni
 struct Meteo {
   int64_t quando, quandoPm, inizio;       // ultimo dato valido, ultime polveri, inizio delle previsioni
   float t, ur, scarto, fonte[FONTI];
-  float vento, max, min, pm25, pm10, press; int64_t quandoPress;   // press: pressione al suolo, hPa
-  int16_t prev[24]; uint8_t pioggia[24];  // prossime 24 ore
+  float max, min, pm25, pm10, press; int64_t quandoPress;   // press: pressione al suolo, hPa
+  int16_t prev[ORE]; uint8_t mm10[ORE], vento2[ORE], dir2[ORE];   // prossime 48 ore: decimi di grado, decimi di mm, m/s x 2, gradi / 2
+  int16_t bassa[ORE], alta[ORE]; int64_t oraFascia;               // tra quali valori stanno i modelli; ora (dal 1970) del primo valore
   uint8_t nFonti, nPrev, codice, ora0; bool giorno;
 };
 struct Stato {
@@ -544,13 +546,13 @@ Lettura leggiAeroporto() {
 }
 
 Lettura leggiOpenMeteo() {
-  char url[420];
+  char url[480];
   snprintf(url, sizeof url,
-    "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&timezone=auto&forecast_days=2&forecast_hours=24"
-    "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,is_day,surface_pressure"
-    "&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min", imp.lat, imp.lon);
+    "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&timezone=auto&forecast_days=2&forecast_hours=48&wind_speed_unit=ms"
+    "&current=temperature_2m,relative_humidity_2m,weather_code,is_day,surface_pressure"
+    "&hourly=temperature_2m,precipitation,wind_speed_10m,wind_direction_10m&daily=temperature_2m_max,temperature_2m_min", imp.lat, imp.lon);
   const char* A = "\"current\":{"; const char* O = "\"hourly\":{"; const char* D = "\"daily\":{";
-  float t, u, v[24];
+  float t, u, v[ORE];
   if (!scarica(url, 6900) || !numero(dopo(A, "\"temperature_2m\":"), -40, 50, t) ||
       !numero(dopo(A, "\"relative_humidity_2m\":"), 1, 100, u)) return {false, 0, 0};
   if (numero(dopo("{", "\"utc_offset_seconds\":"), -50400, 50400, v[0])) controllaFuso(v[0]);
@@ -559,21 +561,49 @@ Lettura leggiOpenMeteo() {
   }
   if (numero(dopo(A, "\"weather_code\":"), 0, 99, v[0])) s.m.codice = (uint8_t)v[0];
   if (numero(dopo(A, "\"is_day\":"), 0, 1, v[0])) s.m.giorno = v[0] > 0;
-  if (numero(dopo(A, "\"wind_speed_10m\":"), 0, 300, v[0])) s.m.vento = v[0];
   if (numero(dopo(A, "\"surface_pressure\":"), 500, 1100, v[0])) { s.m.press = v[0]; s.m.quandoPress = adesso(); }
   if (numero(dopo(D, "\"temperature_2m_max\":"), -40, 55, v[0])) s.m.max = v[0];
   if (numero(dopo(D, "\"temperature_2m_min\":"), -50, 50, v[0])) s.m.min = v[0];
-  int n = elenco(dopo(O, "\"temperature_2m\":"), 24, -40, 55, v);
-  if (n == 24) {
-    for (int i = 0; i < 24; i++) s.m.prev[i] = (int16_t)lroundf(v[i] * 10);
-    n = elenco(dopo(O, "\"precipitation_probability\":"), 24, 0, 100, v);
-    for (int i = 0; i < 24; i++) s.m.pioggia[i] = i < n ? (uint8_t)v[i] : 0;
+  if (elenco(dopo(O, "\"temperature_2m\":"), ORE, -40, 55, v) == ORE) {
+    for (int i = 0; i < ORE; i++) s.m.prev[i] = (int16_t)lroundf(v[i] * 10);
+    int n = elenco(dopo(O, "\"precipitation\":"), ORE, 0, 200, v);
+    for (int i = 0; i < ORE; i++) s.m.mm10[i] = i < n ? (uint8_t)fminf(lroundf(v[i] * 10), 255) : 0;
+    n = elenco(dopo(O, "\"wind_speed_10m\":"), ORE, 0, 120, v);
+    for (int i = 0; i < ORE; i++) s.m.vento2[i] = i < n ? (uint8_t)lroundf(v[i] * 2) : 0;
+    n = elenco(dopo(O, "\"wind_direction_10m\":"), ORE, 0, 360, v);
+    for (int i = 0; i < ORE; i++) s.m.dir2[i] = i < n ? (uint8_t)(lroundf(v[i] / 2) % 180) : 0;
     const char* p = dopo(O, "\"time\":[\"");
     s.m.ora0 = p && strlen(p) > 13 ? atoi(p + 11) : 0;
     s.m.inizio = adesso();
-    s.m.nPrev = 24;
+    s.m.nPrev = ORE;
   }
   return {true, t, vapore(t, u)};
+}
+
+// La stessa previsione secondo quattro servizi meteo: dove non sono d'accordo la fascia si allarga. Ogni 3 ore
+void leggiModelli() {
+  char url[260];
+  snprintf(url, sizeof url,
+    "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&timeformat=unixtime&forecast_hours=48"
+    "&hourly=temperature_2m&models=ecmwf_ifs025,icon_seamless,gfs_seamless,meteofrance_seamless", imp.lat, imp.lon);
+  if (!scarica(url, 6900)) return;
+  float v[ORE];
+  static int16_t bassa[ORE], alta[ORE];
+  int k = 0;
+  for (const char* p = risposta; (p = strstr(p, "\"temperature_2m_")); ) {
+    p = strstr(p, "\":"); if (!p) break;
+    p += 2;
+    if (*p != '[' || elenco(p + 1, ORE, -40, 55, v) < ORE) continue;       // unita' di misura, oppure serie incompleta
+    for (int i = 0; i < ORE; i++) {
+      int16_t d = (int16_t)lroundf(v[i] * 10);
+      if (!k || d < bassa[i]) bassa[i] = d;
+      if (!k || d > alta[i]) alta[i] = d;
+    }
+    k++;
+  }
+  if (k < 2) return;                      // da soli non dicono niente sull'incertezza: resta la fascia di prima
+  memcpy(s.m.bassa, bassa, sizeof bassa); memcpy(s.m.alta, alta, sizeof alta);
+  s.m.oraFascia = adesso() / 3600;
 }
 
 Lettura leggiMetNorway() {                // chiede un contatto a chi usa il servizio: senza email si salta
@@ -636,6 +666,7 @@ void aggiornaMeteo() {                    // con il Wi-Fi gia' acceso
       s.m.quando = adesso();
     }
   }
+  if (om.ok && adesso() / 3600 - s.m.oraFascia >= 3) leggiModelli();
   if (!s.m.quandoPm || adesso() - s.m.quandoPm > 3 * 3600 - 300) leggiPolveri();
 }
 
@@ -1243,149 +1274,297 @@ float raccordo(int i, V v) {
 }
 
 // Dentro (linea spessa) e fuori (linea sottile con ombra) sullo stesso asse
+void scriviSu(int x, int y, const Font& f, const char* t, int modo = 0) {   // cancella quello che c'e' sotto. modo: 0 sinistra, 1 centro, 2 destra
+  int w = larghezza(f, t);
+  x -= modo == 1 ? w / 2 : modo == 2 ? w : 0;
+  display.fillRect(x - 3, y - (&f == &F_XS ? 11 : 14), w + 6, &f == &F_XS ? 15 : 18, GxEPD_WHITE);
+  scrivi(x, y, f, t);
+}
+void disco(float x, float y, float r) {   // cerchio pieno, anche con raggio non intero
+  for (int j = (int)floorf(y - r); j <= (int)ceilf(y + r); j++) for (int i = (int)floorf(x - r); i <= (int)ceilf(x + r); i++)
+    if ((i - x) * (i - x) + (j - y) * (j - y) <= r * r) display.drawPixel(i, j, GxEPD_BLACK);
+}
+void barra(int x, int y, int w, int h, float quota) {   // si riempie da sinistra
+  display.fillRoundRect(x, y, w, h, h / 2, GxEPD_BLACK);
+  display.fillRoundRect(x + 2, y + 2, w - 4, h - 4, h / 2 - 2, GxEPD_WHITE);
+  if (quota > 0) { int k = lroundf(w * fminf(quota, 1)); display.fillRoundRect(x, y, k < h ? h : k, h, h / 2, GxEPD_BLACK); }
+}
+void indice(int x, int y) { for (int k = 0; k < 9; k++) display.drawFastHLine(x - k * 2 / 3, y + k, k * 2 / 3 * 2 + 1, GxEPD_BLACK); }   // punta in alto
+void capsula(int x, int y0, int y1, int y) {            // da massima a minima, con il punto su adesso
+  display.fillRoundRect(x - 6, y0 - 6, 13, y1 - y0 + 13, 6, GxEPD_BLACK);
+  display.fillRoundRect(x - 4, y0 - 4, 9, y1 - y0 + 9, 4, GxEPD_WHITE);
+  display.fillCircle(x, y, 4, GxEPD_BLACK);
+}
+void valore(int y, const char* adesso, const char* alto, const char* basso) {   // tre righe attorno a y
+  scrivi(302, y - 15, F_XS, alto);
+  scrivi(302, y + 10, F_M, adesso);
+  scrivi(302, y + 26, F_XS, basso);
+}
+
+// Temperatura e umidita': a sinistra le due curve, a destra adesso, massima e minima sulla stessa scala
+struct Coppia { bool ok; Riquadro q; int yd, yf, xd, da, a; bool larga; };   // yd, yf: altezza dei due valori scritti; da, a: spazio libero tra le due capsule
 template <class D, class E2>
-void confronto(D dentro, E2 fuori, int minimo, const char* unita, float& dmi, float& dma, float& emi, float& ema) {
+Coppia coppia(D dentro, E2 fuori, float oraD, float oraF, int minimo, const char* unita, bool decimali) {
   int n = s.vista ? s.nSett : s.nGiorno, cap = s.vista ? N_SETT : N_GIORNO;
-  dmi = emi = 999; dma = ema = -999;
+  float dmi = 999, dma = -999, emi = 999, ema = -999;
   for (int i = 0; i < n; i++) {
     if (climaE(i, cap)) { dmi = fminf(dmi, dentro(i)); dma = fmaxf(dma, dentro(i)); }
     if (fuoriE(i, cap)) { emi = fminf(emi, fuori(i)); ema = fmaxf(ema, fuori(i)); }
   }
+  Coppia c = {false, {SX + 32, 52, 208, 190, 0, 1}, 0, 0, 0, 0, 0, false};
+  bool d = dmi <= dma && s.climaOk, f = emi <= ema && esterno();
+  if (n < 3 || (dmi > dma && emi > ema)) { scriviC(200, 150, F_S, "The chart starts after 15 minutes"); return c; }
+  if (d) { dmi = fminf(dmi, oraD); dma = fmaxf(dma, oraD); }
+  if (f) { emi = fminf(emi, oraF); ema = fmaxf(ema, oraF); }
   float mi = fminf(dmi, emi), ma = fmaxf(dma, ema);
-  if (n < 3 || mi > ma) { scriviC(200, 130, F_S, "The chart starts after 15 minutes"); return; }
   static const int P[] = {2, 5, 10, 20};
   int k = 0; while (P[k] < minimo) k++;
-  while (k < 3 && (int)ceilf(ma / P[k]) - (int)floorf(mi / P[k]) > 5) k++;
-  int passo = P[k];
-  int a = (int)floorf(mi / passo) * passo, z = (int)ceilf(ma / passo) * passo;
+  while (k < 3 && (int)ceilf(ma / P[k]) - (int)floorf(mi / P[k]) > 6) k++;
+  int passo = P[k], a = (int)floorf(mi / passo) * passo, z = (int)ceilf(ma / passo) * passo;
   if (z - a < 2 * passo) z = a + 2 * passo;
-  Riquadro q = {SX + 40, 48, DX - SX - 40, 150, a, z};
-  char b[12];
+  c.q.mi = a; c.q.ma = z; c.ok = true;
+  const Riquadro& q = c.q;
+  char b[16], h[24], l[24];
+  if (*unita == '%') for (int y = altezza(q, 60); y <= altezza(q, 40); y += 4) if (q.ma > 40 && q.mi < 60) puntini(q.x + (y / 4 % 2) * 2, y, q.w);
   for (int v = a; v <= z; v += passo) {
-    int y = altezza(q, v);
     snprintf(b, sizeof b, "%d%s", v, unita);
-    scriviDx(SX + 34, y + 5, F_XS, b);
-    if (v > a) puntini(q.x, y, q.w);
+    scriviDx(q.x - 7, altezza(q, v) + 5, F_XS, b);
+    puntini(q.x, altezza(q, v), q.w);
   }
-  curva(q, n, cap, fuori, 1, true, fuoriE);
+  curva(q, n, cap, fuori, 2, false, fuoriE);
   curva(q, n, cap, dentro, 4, false, climaE);
-  display.drawFastHLine(q.x, q.y + q.h, q.w, GxEPD_BLACK);
-  scrivi(q.x, 214, F_XS, s.vista ? "7 days ago" : "24 hours ago");
-  scriviDx(DX, 214, F_XS, "now");
-  int x = 170;
-  display.fillRect(x, 207, 14, 4, GxEPD_BLACK); x = scrivi(x + 19, 214, F_XS, "Inside") + 14;
-  display.drawFastHLine(x, 209, 14, GxEPD_BLACK); scrivi(x + 19, 214, F_XS, "Outside");
-}
-
-void paginaTemperatura() {
-  char b[24];
-  testata("Temperature", s.vista ? "Last 7 days" : "Last 24 hours");
-  float a, z, c, d;
-  confronto([](int i) { return s.vista ? ps(i).t10 / 10.0f : pg(i).t10 / 10.0f; },
-            [](int i) { return s.vista ? ps(i).te10 / 10.0f : raccordo(i, [](int j) { return pg(j).te10 / 10.0f; }); }, 2, "°", a, z, c, d);
-  if (a <= z) intervallo(b, sizeof b, a, z); else snprintf(b, sizeof b, "--");
-  voce(SX, 243, "Inside", b);
-  if (c <= d) intervallo(b, sizeof b, c, d); else snprintf(b, sizeof b, "--");
-  voce(142, 243, "Outside", b);
-  if (esterno() && s.climaOk) snprintf(b, sizeof b, "%+.1f°", decimi(s.m.t - s.temp)); else snprintf(b, sizeof b, "--");
-  voce(276, 243, "Difference", b);
-}
-
-void paginaUmidita() {
-  char b[24];
-  testata("Humidity", s.vista ? "Last 7 days" : "Last 24 hours");
-  float a, z, c, d;
-  confronto([](int i) { return (float)(s.vista ? ps(i).ur : pg(i).ur); },
-            [](int i) { return s.vista ? (float)ps(i).ue : raccordo(i, [](int j) { return (float)pg(j).ue; }); }, 10, "%", a, z, c, d);
-  bool est = esterno() && s.climaOk;
-  if (est) {   // dove l'aria contiene meno acqua, con mezzo grammo di tolleranza
-    float dg = grammi(s.m.t, s.m.ur) - grammi(s.temp, s.umid);
-    snprintf(b, sizeof b, dg < -0.5f ? "Outside" : dg > 0.5f ? "Inside" : "Same");
-  } else snprintf(b, sizeof b, "--");
-  voce(SX, 243, "Drier air", b);
-  if (est) snprintf(b, sizeof b, "%.0f%%", umiditaDa(s.temp, vapore(s.m.t, s.m.ur))); else snprintf(b, sizeof b, "--");
-  voce(142, 243, "Inside if you open", b);
-  if (s.climaOk) snprintf(b, sizeof b, "%.1f°", decimi(rugiadaDa(s.temp, s.umid))); else snprintf(b, sizeof b, "--");
-  voce(300, 243, "Dew point", b);
-}
-
-void paginaFuori() {                      // adesso e prossime 24 ore
-  char b[40];
-  testata("Outside", s.m.nPrev && esterno() ? cielo(s.m.codice) : nullptr);
-  if (!esterno()) { scriviC(200, 150, F_S, strlen(imp.ssid) ? "Waiting for outdoor data" : "Set up Wi-Fi: hold 1 s on the main page"); return; }
-  int x = scrivi(SX - 2, 90, F_L, (snprintf(b, sizeof b, "%.1f°", decimi(s.m.t)), b));
-  snprintf(b, sizeof b, "%.0f%% humidity", s.m.ur); scrivi(x + 14, 70, F_T, b);
-  snprintf(b, sizeof b, "Wind %.0f km/h", s.m.vento); scrivi(x + 14, 90, F_S, b);
-  icona(356, 72, s.m.codice, s.m.giorno);
-
-  int salto = s.m.nPrev ? (int)((adesso() - s.m.inizio) / 3600) : 24;
-  int n = 24 - salto;
-  if (n >= 6) {
-    int mi = 999, ma = -999;
-    for (int i = salto; i < 24; i++) { if (s.m.prev[i] < mi) mi = s.m.prev[i]; if (s.m.prev[i] > ma) ma = s.m.prev[i]; }
-    const int y0 = 122, h = 56, base = 204;
-    auto X = [&](float i) { return SX + 8 + (int)lroundf(i * (DX - SX - 16) / (n - 1)); };
-    auto Y = [&](float v) { return y0 + h - (int)lroundf((v - mi) * h / (ma - mi < 20 ? 20 : ma - mi)); };
-    int py = -1;
-    for (int px = X(0); px <= X(n - 1); px++) {
-      float i = (float)(px - X(0)) * (n - 1) / (X(n - 1) - X(0)); int k = (int)i; if (k > n - 2) k = n - 2;
-      float v = s.m.prev[salto + k] + (s.m.prev[salto + k + 1] - s.m.prev[salto + k]) * (i - k);
-      int y = Y(v), a = y, z = y;
-      if (py >= 0) { if (py < y) a = py + 1; else if (py > y) z = py - 1; }
-      display.drawFastVLine(px, a - 1, z - a + 3, GxEPD_BLACK);
-      py = y;
-    }
-    for (int i = 0; i < n; i++) {
-      int p = s.m.pioggia[salto + i];
-      if (p >= 20) { int k = p * 26 / 100; retino(X(i) - 5, base - k, 11, k); display.drawFastHLine(X(i) - 5, base - k, 11, GxEPD_BLACK); }
-      if (i % 4 == 0 && i < n - 2) {
-        snprintf(b, sizeof b, "%d°", (int)lroundf(s.m.prev[salto + i] / 10.0f)); scriviC(X(i) + 4, Y(s.m.prev[salto + i]) - 8, F_XS, b);
-        snprintf(b, sizeof b, i ? "%02d" : "now", (s.m.ora0 + salto + i) % 24); scriviC(X(i) + 4, 220, F_XS, b);
+  scrivi(q.x, 264, F_XS, s.vista ? "7 days ago" : "24 hours ago");
+  scriviDx(q.x + q.w, 264, F_XS, "now");
+  // nomi sulle curve: quella piu' alta ha il nome sopra, l'altra sotto se sono vicine
+  float md = 0, mf = 0; int nd = 0, nf = 0, altoD = 999, bassoD = 0, altoF = 999, bassoF = 0;
+  for (int i = 0; i < n; i++) {
+    bool vicino = i + cap - n < cap * 2 / 5 || i < cap / 6;
+    if (climaE(i, cap)) { int y = altezza(q, dentro(i)); md += y; nd++; if (vicino) { if (y < altoD) altoD = y; if (y > bassoD) bassoD = y; } }
+    if (fuoriE(i, cap)) { int y = altezza(q, fuori(i)); mf += y; nf++; if (vicino) { if (y < altoF) altoF = y; if (y > bassoF) bassoF = y; } }
+  }
+  int x0 = q.x + q.w - (int)((float)n / cap * q.w) + 4; if (x0 > q.x + q.w - 60) x0 = q.x + q.w - 60;
+  bool dSopra = !nf || (nd && md / nd <= mf / nf);
+  auto nome = [&](const char* t, int alto, int basso, bool sopra) {
+    int y = sopra ? alto - 9 : basso + 20;
+    if (y < 56) y = basso + 20;
+    if (y > 240) y = alto - 9;
+    scriviSu(x0, y, F_S, t);
+  };
+  if (nd && altoD < 999) nome("Inside", altoD, bassoD, dSopra);
+  if (nf && altoF < 999) nome("Outside", altoF, bassoF, !dSopra || (nd && altoF - bassoD > 44));
+  if (*unita == '%' && q.ma >= 60 && q.mi <= 40) {          // "comfort" dove le curve sono lontane
+    int meglio = -1, dove = 0, y = altezza(q, 60) + 13;
+    for (int k = 1; k < 8; k++) {
+      int x = q.x + q.w * k / 8, d = 999;
+      for (int j = -30; j <= 30; j += 6) {
+        int i = (x + j - q.x) * (cap - 1) / (q.w - 1) - (cap - n);
+        if (i < 0 || i >= n) continue;
+        if (climaE(i, cap)) { int z = abs(altezza(q, dentro(i)) - y + 5); if (z < d) d = z; }
+        if (fuoriE(i, cap)) { int z = abs(altezza(q, fuori(i)) - y + 5); if (z < d) d = z; }
       }
+      if (d > meglio) { meglio = d; dove = x; }
     }
-    display.drawFastHLine(SX, base, DX - SX, GxEPD_BLACK);
+    if (meglio > 11) scriviSu(dove, y, F_XS, "comfort", 1);
   }
-  int pmax = 0; for (int i = salto; i < 24 && i < salto + 12; i++) if (s.m.pioggia[i] > pmax) pmax = s.m.pioggia[i];
-  intervallo(b, sizeof b, s.m.min, s.m.max); voce(SX, 246, "Today", b);
-  snprintf(b, sizeof b, "%d%%", pmax); voce(138, 246, "Rain, 12 h", b);
-  if (polveri()) snprintf(b, sizeof b, "%.0f", s.m.pm25); else snprintf(b, sizeof b, "--"); voce(234, 246, "PM2.5", b);
-  if (polveri() && s.m.pm10 == s.m.pm10) snprintf(b, sizeof b, "%.0f", s.m.pm10); else snprintf(b, sizeof b, "--"); voce(316, 246, "PM10", b);
+  // a destra
+  int yd = altezza(q, oraD), yf = altezza(q, oraF), d0 = altezza(q, dma), d1 = altezza(q, dmi), f0 = altezza(q, ema), f1 = altezza(q, emi);
+  bool insieme = d && f && d0 - 16 < f1 && f0 - 16 < d1;            // le capsule si toccherebbero: una accanto all'altra
+  int xd = insieme ? 270 : 280, xf = insieme ? 287 : 280;
+  c.yd = yd; c.yf = yf; c.xd = xd;
+  c.da = yd <= yf ? d1 : f1; c.a = yd <= yf ? f0 : d0;
+  if (d && f) {
+    int &su = yd <= yf ? c.yd : c.yf, &giu = yd <= yf ? c.yf : c.yd;
+    if (giu - su < 64) { int m = (su + giu) / 2; su = m - 32; giu = m + 32; }
+    if (su < 66) { giu += giu - su < 65 ? 66 - su : 0; su = 66; }
+    if (giu > 212) { su -= giu - su < 65 ? giu - 212 : 0; giu = 212; }
+    c.larga = giu - su >= 92 && !insieme;
+  } else { int& y = d ? c.yd : c.yf; y = y < 66 ? 66 : y > 212 ? 212 : y; }
+  auto scritte = [&](int y, float ora, float alto, float basso, const char* chi) {   // con le capsule vicine serve il nome
+    snprintf(b, sizeof b, decimali ? "%.1f%s" : "%.0f%s", decimi(ora), unita);
+    snprintf(h, sizeof h, "%smax %ld%s", insieme ? chi : "", lroundf(alto), unita);
+    snprintf(l, sizeof l, "min %ld%s", lroundf(basso), unita);
+    valore(y, b, h, l);
+  };
+  if (d) { capsula(xd, d0, d1, yd); scritte(c.yd, oraD, dma, dmi, "in, "); }
+  if (f) { capsula(xf, f0, f1, yf); scritte(c.yf, oraF, ema, emi, "out, "); }
+  return c;
 }
-
-void paginaAria() {
+void paginaTemperatura() {
+  testata("Temperature", s.vista ? "7 days" : "24 hours");
+  Coppia c = coppia([](int i) { return s.vista ? ps(i).t10 / 10.0f : pg(i).t10 / 10.0f; },
+                    [](int i) { return s.vista ? ps(i).te10 / 10.0f : raccordo(i, [](int j) { return pg(j).te10 / 10.0f; }); }, s.temp, s.m.t, 2, "°", true);
+  if (!c.ok || !esterno() || !s.climaOk) return;
   char b[32];
-  snprintf(b, sizeof b, "CO₂ %u ppm · %s", decine(s.co2), s.vista ? "7 days" : "24 hours");
-  testata("Air", b);
-  Riassunto r = riassumi();
-  int alto = r.ma;
-  if (s.vista) for (int i = 0; i < s.nSett; i++) if (ps(i).picco > alto) alto = ps(i).picco;
-  int ma = alto > 1150 ? (alto / 400 + 1) * 400 : 1200, passo = ma > 2400 ? (ma - 400) / 4 : ma > 1600 ? 400 : 200;
-  Riquadro q = {SX + 36, 50, DX - SX - 36, 148, 400, ma};
-  for (int v = 400; v <= ma; v += passo) {
-    int y = altezza(q, v);
-    snprintf(b, sizeof b, "%d", v);
-    scriviDx(SX + 28, y + 5, F_XS, b);
-    if (v > 400 && v != 1000) puntini(q.x, y, q.w);
+  float diff = fabsf(decimi(s.m.t) - decimi(s.temp));
+  if (c.larga) {                          // la freccia misura la distanza tra i due
+    int a = (c.yd < c.yf ? c.yd : c.yf) + 34, z = (c.yd < c.yf ? c.yf : c.yd) - 34, m = (a + z) / 2;
+    if (a < c.da + 14) a = c.da + 14;
+    if (z > c.a - 14) z = c.a - 14;
+    snprintf(b, sizeof b, "%.1f°", diff);
+    if (z - a >= 14) display.drawFastVLine(280, a, z - a + 1, GxEPD_BLACK);
+    for (int k = 1; k < 5 && z - a >= 14; k++) { display.drawPixel(280 - k, a + k, GxEPD_BLACK); display.drawPixel(280 + k, a + k, GxEPD_BLACK);
+                                  display.drawPixel(280 - k, z - k, GxEPD_BLACK); display.drawPixel(280 + k, z - k, GxEPD_BLACK); }
+    scrivi(302, m + 6, F_S, b);
+  } else { snprintf(b, sizeof b, "difference %.1f°", diff); scriviDx(DX, 264, F_XS, b); }
+}
+void paginaUmidita() {
+  testata("Humidity", s.vista ? "7 days" : "24 hours");
+  Coppia c = coppia([](int i) { return (float)(s.vista ? ps(i).ur : pg(i).ur); },
+                    [](int i) { return s.vista ? (float)ps(i).ue : raccordo(i, [](int j) { return (float)pg(j).ue; }); }, s.umid, s.m.ur, 10, "%", false);
+  if (!c.ok) return;
+  char b[32];
+  if (!s.climaOk) return;
+  if (esterno()) {                        // dove arriverebbe l'umidita' interna aprendo la finestra
+    float u = umiditaDa(s.temp, vapore(s.m.t, s.m.ur));
+    snprintf(b, sizeof b, "if open %.0f%%", u); scriviDx(DX, 262, F_XS, b);
+    int x = DX - larghezza(F_XS, b) - 9, y = altezza(c.q, u);
+    display.fillCircle(x, 257, 4, GxEPD_BLACK); display.fillCircle(x, 257, 2, GxEPD_WHITE);
+    display.fillCircle(c.xd, y, 4, GxEPD_BLACK); display.fillCircle(c.xd, y, 2, GxEPD_WHITE);
   }
-  for (int i = 0, y = altezza(q, 1000); i < q.w; i += 8) display.drawFastHLine(q.x + i, y, 4, GxEPD_BLACK);
-  if (s.vista) {
-    curva(q, s.nSett, N_SETT, [](int i) { return (float)ps(i).picco; }, 1, false);
-    curva(q, s.nSett, N_SETT, [](int i) { return (float)ps(i).media; }, 3, true);
-  } else curva(q, s.nGiorno, N_GIORNO, [](int i) { return (float)pg(i).co2; }, 3, true);
-  display.drawFastHLine(q.x, q.y + q.h, q.w, GxEPD_BLACK);
-  scrivi(q.x, 214, F_XS, s.vista ? "7 days ago" : "24 hours ago");
-  if (s.vista) scriviC(q.x + q.w / 2, 214, F_XS, "thin line: peaks");
-  scriviDx(DX, 214, F_XS, "now");
+  snprintf(b, sizeof b, "dew point %.1f°", decimi(rugiadaDa(s.temp, s.umid))); scriviDx(DX, 278, F_XS, b);
+}
+void paginaFuori() {                      // prossime 48 ore: temperatura con la sua incertezza, pioggia, vento
+  char b[40];
+  testata("Next 48 hours");
+  int salto = s.m.nPrev ? (int)(adesso() / 3600 - s.m.inizio / 3600) : ORE, n = ORE - salto;
+  if (!esterno() || n < 12) { scriviC(200, 150, F_S, strlen(imp.ssid) ? "Waiting for outdoor data" : "Set up Wi-Fi: hold 1 s on the main page"); return; }
+  const int x0 = SX + 28, w = DX - x0, y0 = 50, h = 84, base = 172;
+  int df = (int)(adesso() / 3600 - s.m.oraFascia), nf = df >= 0 && df < 12 ? ORE - df : 0;      // fascia: quante ore restano
+  if (nf > n) nf = n;
+  auto T = [&](int i) { return s.m.prev[salto + i] / 10.0f; };
+  auto B = [&](int i) { return fminf(s.m.bassa[df + i] / 10.0f, T(i)); };
+  auto A = [&](int i) { return fmaxf(s.m.alta[df + i] / 10.0f, T(i)); };
+  float mi = 99, ma = -99;
+  for (int i = 0; i < n; i++) { mi = fminf(mi, i < nf ? B(i) : T(i)); ma = fmaxf(ma, i < nf ? A(i) : T(i)); }
+  if (ma - mi < 4) { float m = (ma + mi) / 2; mi = m - 2; ma = m + 2; }
+  auto X = [&](float i) { return x0 + (int)lroundf(i * (w - 1) / (n - 1)); };
+  auto Y = [&](float v) { return y0 + h - (int)lroundf((v - mi) * h / (ma - mi)); };
+  static const int P[] = {2, 5, 10};
+  int k = 0; while (k < 2 && (ma - mi) / P[k] > 4) k++;
+  for (int v = (int)ceilf(mi / P[k]) * P[k]; v <= ma; v += P[k]) {
+    snprintf(b, sizeof b, "%d°", v); scriviDx(x0 - 7, Y(v) + 5, F_XS, b);
+    puntini(x0, Y(v), w);
+  }
+  int prima = -1;
+  for (int px = 0; px < w; px++) {
+    float f = (float)px * (n - 1) / (w - 1); int i = (int)f; if (i > n - 2) i = n - 2; f -= i;
+    if (i + 1 < nf) for (int y = Y(A(i) + (A(i + 1) - A(i)) * f), z = Y(B(i) + (B(i + 1) - B(i)) * f); y <= z; y++)
+      if (y % 2 == 0 && (px + y) % 4 == 0) display.drawPixel(x0 + px, y, GxEPD_BLACK);
+    int y = Y(T(i) + (T(i + 1) - T(i)) * f), a = y, z = y;
+    if (prima >= 0) { if (prima < y) a = prima + 1; else if (prima > y) z = prima - 1; }
+    display.drawFastVLine(x0 + px, a - 1, z - a + 3, GxEPD_BLACK);
+    prima = y;
+  }
+  int mm = 0, mmax = 16, vento = 0;
+  for (int i = 0; i < n; i++) {
+    mm += s.m.mm10[salto + i];
+    if (s.m.mm10[salto + i] > mmax) mmax = s.m.mm10[salto + i];
+    if (s.m.vento2[salto + i] > vento) vento = s.m.vento2[salto + i];
+  }
+  for (int i = 0; i < n; i++) if (int p = s.m.mm10[salto + i]) { int a = p * 24 / mmax; if (a < 2) a = 2; display.fillRect(X(i) - 2, base - a, 5, a, GxEPD_BLACK); }
+  display.drawFastHLine(x0, base, w, GxEPD_BLACK);
+  scriviDx(x0 - 7, base + 1, F_XS, "mm"); scriviDx(x0 - 7, 199, F_XS, "m/s");
+  for (int i = 1; i < n; i += 4) {        // la freccia va dove va il vento, piu' e' lunga piu' e' forte
+    float v = s.m.vento2[salto + i] / 2.0f, g = s.m.dir2[salto + i] * 2 * 0.0174533f, l = 3 + (v > 20 ? 20 : v) * 0.7f;
+    float dx = -sinf(g), dy = cosf(g); int cx = X(i), cy = 194;
+    if (cx > DX - 14) cx = DX - 14;
+    if (v < 0.5f) { display.fillCircle(cx, cy, 2, GxEPD_BLACK); continue; }
+    int ax = cx - lroundf(dx * l), ay = cy - lroundf(dy * l), bx = cx + lroundf(dx * l), by = cy + lroundf(dy * l);
+    tratto(ax, ay, bx, by);
+    for (int q = -1; q <= 1; q += 2) { float z = atan2f(dy, dx) + q * 2.55f; tratto(bx, by, bx + lroundf(6 * cosf(z)), by + lroundf(6 * sinf(z))); }
+  }
+  for (int i = 0; i < n; i++) {
+    int o = (s.m.ora0 + salto + i) % 24;
+    if (o % 12) continue;
+    for (int y = y0; y < base; y += 4) display.drawPixel(X(i), y, GxEPD_BLACK);
+    if (X(i) < x0 + 44 || X(i) > DX - 8) continue;
+    snprintf(b, sizeof b, "%02d", o); scriviC(X(i), 222, F_XS, b);
+  }
+  scrivi(x0, 222, F_XS, "now");
+  snprintf(b, sizeof b, "%.1f mm", mm / 10.0f); voce(SX, 243, "Rain", b);
+  snprintf(b, sizeof b, "%.0f m/s", vento / 2.0f); voce(142, 243, "Peak wind", b);
+  char d[12] = "--";
+  if (polveri() && s.m.pm10 == s.m.pm10) snprintf(d, sizeof d, "%.0f", s.m.pm10);
+  if (polveri()) snprintf(b, sizeof b, "%.0f / %s", s.m.pm25, d); else snprintf(b, sizeof b, "--");
+  voce(268, 243, "PM2.5 / PM10", b);
+}
+void paginaSettimana() {                  // un punto per ogni ora: piu' e' grande, piu' CO2 c'era
+  char b[24];
+  testata("Air", "CO₂, 7 days");
+  if (!s.oraOk || !s.nSett) { scriviC(200, 150, F_S, s.oraOk ? "The first dot appears after one hour" : "Set up Wi-Fi: this page needs the time"); return; }
+  const int x0 = 62, y0 = 58;
+  static const char* const G[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  time_t fine = (time_t)adesso() - s.nSomma * CICLO_SECONDI; struct tm l;
+  localtime_r(&fine, &l);
+  long oggi = giorni(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday);
+  int gs = l.tm_wday;
+  static uint16_t v[N_SETT]; int n = 0, oltre = 0, picco = 0;
+  for (int r = 0; r < 7; r++) scrivi(SX, y0 + r * 23 + 5, F_XS, G[(gs + 1 + r) % 7]);
+  for (int i = 0; i < s.nSett; i++) {
+    Ora o = ps(i);
+    if (!o.media) continue;
+    time_t q = fine - (time_t)(s.nSett - 1 - i) * 3600 - 1800;        // a meta' dell'ora misurata
+    localtime_r(&q, &l);
+    int r = 6 - (int)(oggi - giorni(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday));
+    int k = n++; while (k && v[k - 1] > o.media) { v[k] = v[k - 1]; k--; }      // in ordine, per la mediana
+    v[k] = o.media;
+    if (o.media >= 1000) oltre++;
+    if (o.picco > picco) picco = o.picco;
+    if (r < 0) continue;
+    float e = o.media > 420 ? o.media - 420 : 0, g = sqrtf(e / 1000) * 6.6f;
+    disco(x0 + l.tm_hour * 13.6f, y0 + r * 23, g < 0.6f ? 0.6f : g > 6.4f ? 6.4f : g);
+  }
+  for (int o = 0; o < 24; o += 6) { snprintf(b, sizeof b, "%02d", o); scriviC(x0 + o * 13.6f, 220, F_XS, b); }
+  scriviC(x0 + 23 * 13.6f, 220, F_XS, "23");
+  if (n) snprintf(b, sizeof b, "%u ppm", decine(v[n / 2])); else snprintf(b, sizeof b, "--");
+  voce(SX, 243, "Median", b);
+  snprintf(b, sizeof b, "%u ppm", decine(picco)); voce(150, 243, "Highest", b);
+  snprintf(b, sizeof b, "%d h", oltre); voce(290, 243, "Over 1000", b);
+}
+void paginaAria() {
+  if (s.vista) { paginaSettimana(); return; }
+  char b[40];
+  testata("Air", "CO₂, 24 hours");
+  int alto = riassumi().ma;
+  auto Xp = [](float v) { return SX + (int)lroundf((v < 400 ? 0 : v > 2000 ? 1600 : v - 400) * (DX - SX) / 1600); };
+  if (s.co2) snprintf(b, sizeof b, "%u", decine(s.co2)); else snprintf(b, sizeof b, "--");
+  scrivi(scrivi(SX - 2, 90, F_L, b) + 8, 90, F_T, "ppm");
+  barra(SX, 100, DX - SX, 18, (s.co2 - 400) / 1600.0f);
+  if (alto) {                             // il massimo del giorno resta segnato, come nei vecchi strumenti
+    int x = Xp(alto); if (x < SX + 9) x = SX + 9; if (x > DX - 9) x = DX - 9;
+    if (alto > s.co2 + 40) display.fillRect(x - 1, 100, 2, 18, GxEPD_BLACK);
+    indice(x, 121);
+    snprintf(b, sizeof b, "highest %u", decine(alto)); scriviDx(DX, 90, F_S, b);
+    indice(DX - larghezza(F_S, b) - 12, 80);
+  }
+  int xm = Xp(1000);
+  if (s.co2 >= 1000) display.fillRect(xm - 2, 102, 5, 14, GxEPD_WHITE);
+  display.fillRect(xm - 1, 95, 3, 28, GxEPD_BLACK);
+  int xt = xm; if (alto && abs(Xp(alto) - xm) < 30) xt = Xp(alto) >= xm ? xm - 24 : xm + 24;
+  scriviC(xt, 138, F_S, "1000");
+
+  int ma = alto > 1150 ? (alto / 200 + 1) * 200 : 1200;
+  Riquadro q = {SX, 158, 284, 82, 400, ma};
+  curva(q, s.nGiorno, N_GIORNO, [](int i) { return (float)pg(i).co2; }, 3, true);
+  int ym = altezza(q, 1000), fine = q.x + q.w;
+  for (int x = SX; x < DX; x += 8) display.drawFastHLine(x, ym, 4, GxEPD_BLACK);
+  display.drawFastHLine(SX, q.y + q.h, DX - SX, GxEPD_BLACK);
   int m = minutiA(1000);
-  if (s.co2 >= 1000) voce(SX, 243, "Over 1000 ppm", "Air out");
-  else {
-    if (m >= 0) tempo(b, sizeof b, m); else snprintf(b, sizeof b, "Not soon");
-    voce(SX, 243, "1000 ppm in", b);
-  }
-  char d[20];
-  if (s.cicloAria) { durata(d, sizeof d, s.ciclo - s.cicloAria); snprintf(b, sizeof b, "%s ago", d); } else snprintf(b, sizeof b, "--");
-  voce(160, 243, "Last aired", b);
-  snprintf(b, sizeof b, "%u", decine(alto)); voce(312, 243, "Highest", b);
+  if (m >= 0) {                           // la curva prosegue tratteggiata fino a 1000
+    int x = fine + 6 + m * q.w / 1440, y = altezza(q, s.co2);
+    for (int k = 0; k < 11; k += 2) tratto(fine + (x - fine) * k / 11, y + (ym - y) * k / 11, fine + (x - fine) * (k + 1) / 11, y + (ym - y) * (k + 1) / 11);
+    display.fillCircle(x, ym, 4, GxEPD_BLACK); display.fillCircle(x, ym, 2, GxEPD_WHITE);
+    char d[24]; tempo(d, sizeof d, m); snprintf(b, sizeof b, "1000 in %s", d);
+    scriviSu(DX, ym - 9, F_S, b, 2);
+  } else scriviSu(DX, ym - 9, F_XS, "1000", 2);
+  int fa = s.cicloAria ? (int)(s.ciclo - s.cicloAria) : N_GIORNO;
+  if (fa < N_GIORNO - 1) {                // ultimo ricambio d'aria
+    int x = fine - 1 - fa * (q.w - 1) / (N_GIORNO - 1);
+    char d[20]; durata(d, sizeof d, fa); snprintf(b, sizeof b, "aired %s ago", d);
+    indice(x, 243);
+    if (x - 12 - larghezza(F_XS, b) > SX) scriviDx(x - 12, 257, F_XS, b); else scrivi(x + 12, 257, F_XS, b);
+    if (fine - x > 26) scriviC(fine, 257, F_XS, "now");
+  } else { scriviC(fine, 257, F_XS, "now"); scrivi(SX, 257, F_XS, "24 hours ago"); }
 }
 
 void paginaStato() {

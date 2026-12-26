@@ -122,12 +122,10 @@ PRESSIONE: ogni ora lo SCD41 riceve la pressione dell'aria da Open-Meteo,
 perche' la CO2 letta cambia di circa l'1% ogni 10 hPa. Se manca da
 6 ore si usa quella tipica per l'altitudine.
 
-STATO: questa versione ha cinque schermate invece di sette (Status e' nel menu) e aggiunge: avviso "Charge soon", percentuale nel simbolo della batteria
-(stimata mentre carica), numeri arrotondati, ora dell'ultimo aggiornamento,
-qualita' dell'aria esterna a parole (classi UBA per le polveri), ora consigliata
-per aprire in estate, menu dalla schermata principale, tocchi mai persi,
-calibrazione annullata se l'aria non e' esterna, riavvio automatico,
-sensore SHT45 per temperatura e umidita', aggiornamento da internet.
+STATO: versione 1.2. Cinque pagine: principale, temperatura, umidita',
+prossime 48 ore, aria. Temperatura e umidita' mostrano a destra adesso,
+massima e minima; la pagina 48 ore ha pioggia, vento e la fascia di
+incertezza tra quattro modelli meteo; aria a 7 giorni ha un punto per ora.
 GitHub la compila con le librerie vere a ogni modifica. Il comportamento
 e' stato provato solo in simulazione: non ancora su una scheda.
 
