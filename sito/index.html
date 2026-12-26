@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>aria, prima installazione</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1ece2;color:#1c1c1a;font:17px/1.5 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:520px;margin:auto;padding:56px 24px}
+h1{font-size:44px;line-height:1.1;margin:0 0 6px;letter-spacing:-.03em}
+h2{font-size:20px;margin:40px 0 8px}
+p{margin:0 0 14px}.piano{color:#6b675e}
+ol{padding-left:22px;margin:24px 0 30px}li{margin:0 0 10px}
+button{width:100%;min-height:54px;border:0;border-radius:27px;background:#1c1c1a;color:#fff;font:600 17px system-ui;cursor:pointer}
+button:focus-visible{outline:3px solid #1c1c1a;outline-offset:3px}
+.avviso{display:block;padding:16px 18px;border-radius:14px;background:#fff}
+esp-web-install-button:not(:defined) .avviso{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>aria</h1>
+<p class="piano">Prima installazione. <span id="v"></span></p>
+<ol>
+<li>Apri questa pagina su un computer con Chrome o Edge.</li>
+<li>Collega la scheda con un cavo USB-C che trasmetta anche i dati.</li>
+<li>Premi Installa e scegli la porta della scheda.</li>
+<li>Se compare “Erase device”, spuntalo solo la prima volta: cancella reti e grafici.</li>
+</ol>
+<esp-web-install-button manifest="manifest.json">
+<button slot="activate">Installa</button>
+<span slot="unsupported" class="avviso">Questo browser non può parlare con la scheda. Serve un computer con Chrome o Edge.</span>
+<span slot="not-allowed" class="avviso">La pagina va aperta con https.</span>
+</esp-web-install-button>
+<h2>Se la scheda non compare</h2>
+<p>Prova un altro cavo: molti servono solo per caricare.</p>
+<h2>Dopo la prima volta</h2>
+<p>Il cavo non serve più. Sul monitor tieni premuto 1 secondo la pagina principale e scegli Update.</p>
+</main>
+<script>
+fetch('versione.txt',{cache:'no-store'}).then(r=>r.text()).then(t=>{const r=t.split('\n');if(r[0]==='aria')document.getElementById('v').textContent='Versione '+r[1]+'.'}).catch(()=>{});
+</script>
+</body>
+</html>

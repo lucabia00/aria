@@ -1,0 +1,137 @@
+MONITOR ARIA - firmware per LaskaKit ESPink v3.6 (ESP32-S3)
+
+1. Arduino IDE 2.x > Preferenze > URL schede aggiuntive:
+   https://espressif.github.io/arduino-esp32/package_esp32_index.json
+   Gestore schede: installa "esp32" di Espressif, versione 3.x.
+2. Gestore librerie (accetta le dipendenze):
+   - Sensirion I2C SCD4x
+   - GxEPD2
+   - PubSubClient
+3. Apri monitor_aria.ino. Per L'Aia non serve modificare niente:
+   Wi-Fi e nome della stanza si scelgono dal telefono.
+   Le altre impostazioni sono in config.h.
+   Il programma e' in programma.cpp, i caratteri in caratteri.h,
+   il disegno della schermata di spegnimento in spento.h.
+4. Strumenti:
+   Scheda: ESP32S3 Dev Module
+   Flash Size: 16MB
+   PSRAM: OPI PSRAM
+   Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)
+   USB CDC On Boot: Disabled
+5. Carica con un cavo USB-C dati.
+
+SENZA ARDUINO IDE: GitHub compila il programma a ogni modifica e lo
+pubblica su https://lucabia00.github.io/aria/ . Da li' si fa la prima
+installazione con un computer, Chrome o Edge e un cavo USB-C dati.
+I punti da 1 a 5 servono solo a chi vuole compilarlo da se'.
+
+AGGIORNARE: dopo la prima volta il cavo non serve. 1 secondo sulla
+principale, voce Update: se c'e' una versione diversa la mostra, e 1
+secondo la installa. Serve almeno il 30% di batteria. Le impostazioni e
+lo storico restano. Un file interrotto, danneggiato o non nostro viene
+rifiutato e non cambia niente. Se la versione nuova si blocca al primo
+avvio, la scheda torna da sola a quella di prima.
+L'indirizzo si cambia in config.h (AGGIORNAMENTI).
+
+SCHERMO: sulla scheda c'e' un piccolo selettore (DIP). Va impostato
+a scheda spenta: 1 = OFF, 2 = ON (confermato da LaskaKit). Se
+l'immagine non compare o e' sbiadita, stacca la corrente e prova
+2 = OFF. Lascia sempre 1 su OFF.
+
+PULSANTE: collega il filo giallo (SCK) e il nero (GND) del cavetto
+uSup-SPI a due piedini del pulsante che si toccano solo premendo.
+   Tocco: pagina successiva.
+   1 secondo sui grafici: 24 ore / 7 giorni.
+   1 secondo sulla principale: menu (Status, Wi-Fi, spegnimento, CO2, Update).
+   4 secondi su qualsiasi pagina: spegne.
+   3 secondi da spento: accende (cosi' in borsa non parte da solo).
+Senza pulsante il monitor funziona lo stesso, sulla pagina principale.
+
+PRIMA ACCENSIONE: si accende collegando la batteria. Mostra un codice
+QR: inquadralo, entra nella rete Air-Monitor (password freshair) e
+scegli il tuo Wi-Fi nella pagina che si apre. Se non si apre, vai a
+http://192.168.4.1. Il telefono puo' avvisare che la rete non ha
+internet: resta collegato. Solo reti a 2,4 GHz.
+Poi si ricollega sempre da solo, anche dopo aver cambiato batteria.
+Dopo 10 minuti senza scelte parte senza Wi-Fi.
+
+PIU' RETI: il monitor ricorda le ultime 5 reti, ognuna con password,
+nome della stanza, posizione e stazioni meteo. Se quella in uso non
+risponde cerca le altre e passa da solo a quella che trova, entro
+mezz'ora; per farlo subito spegnilo e riaccendilo.
+Per aggiungere una rete nuova: 1 secondo sulla principale, Wi-Fi setup.
+Per una rete gia' usata la password si puo' lasciare vuota.
+
+POSIZIONE: quando imposti il Wi-Fi, cambia rete o lo riaccendi, il monitor cerca da solo
+dove si trova e sceglie stazione meteo, aeroporto, centralina, altitudine
+e fuso orario. Usa le reti Wi-Fi vicine (beaconDB: riceve gli indirizzi
+delle reti intorno, non le password). Se non le conosce, la posizione
+viene dalla connessione internet e puo' sbagliare di decine di km.
+In quel caso scrivi la citta' nella pagina del telefono: vale piu' di tutto.
+La posizione usata e' nel menu, in Status, alla voce Location.
+Nomi e password delle reti Wi-Fi restano nella memoria della scheda.
+I dati scelti dal telefono valgono piu' di quelli in config.h.
+
+NOTTE: da mezzanotte alle 6 lo schermo non si aggiorna da solo e il meteo
+si legge al massimo una volta, per consumare meno. Le misure continuano
+ogni 5 minuti e finiscono nei grafici. Un tocco riporta tutto come di
+giorno per mezz'ora, poi torna la notte; se il meteo ha piu' di un'ora
+si aggiorna in quel momento, circa 10 secondi dopo il tocco. Alle 6 schermo, ora e meteo si
+aggiornano. Gli orari si cambiano in config.h (NOTTE_DALLE, NOTTE_ALLE).
+
+SPENTO: sensore e schermo non ricevono corrente e la scheda dorme.
+Lo storico resta. Per togliere del tutto corrente stacca la batteria.
+
+LINGUA: tutte le schermate sono in inglese. Il nome della stanza
+in alto si sceglie dal telefono, insieme al Wi-Fi.
+
+METEO ESTERNO: serve il Wi-Fi. Parte impostato per L'Aia. Ogni ora
+il monitor legge temperatura e umidita' fuori da quattro servizi gratuiti
+e ne fa la media, scartando un valore anomalo:
+   - stazione KNMI piu' vicina, misura vera (Buienradar), solo in Olanda:
+     per L'Aia e' Voorschoten
+   - aeroporto piu' vicino, misura vera (aviationweather.gov)
+   - Open-Meteo, che da' anche previsioni e pioggia
+   - MET Norway: funziona solo se scrivi la tua email nella pagina
+     del Wi-Fi
+Polveri sottili: centralina Luchtmeetnet entro 20 km (12 citta' olandesi,
+per L'Aia Rebecquestraat); altrove Open-Meteo Air Quality (modello CAMS).
+Dopo 3 ore senza dati il valore esterno sparisce.
+Fonti: Buienradar.nl (https://www.buienradar.nl), Luchtmeetnet/RIVM,
+Open-Meteo.com (CC BY 4.0), MET Norway, NOAA AWC, CAMS, beaconDB,
+nomi dei luoghi (c) OpenStreetMap contributors, ODbL. Uso personale.
+
+STORICO: ogni ora viene salvato nella memoria interna della scheda.
+Resta anche senza batteria; si perde al massimo l'ultima ora.
+
+SENSORI: lo SHT45 misura temperatura e umidita', lo SCD41 la CO2. Sono in
+fila sullo stesso connettore: scheda I2C -> cavetto uSup 20 cm -> SHT45 ->
+cavetto uSup 10 cm -> SCD41. Per lo SHT45 non serve nessuna libreria.
+Se lo SHT45 non risponde, temperatura e umidita' arrivano dallo SCD41:
+nel menu, in Status, la voce Sensors dice quale dei due controllare.
+
+MUFFA: l'avviso "Mould risk" non scatta piu' a un'umidita' fissa. Il monitor
+stima quanto e' umida l'aria a contatto con le pareti fredde, da temperatura
+e umidita' in casa e temperatura fuori, sulla media di 24 ore. Avvisa
+sopra l'80% e smette appena arieggi. E' una stima: usa il fattore 0,65
+(FATTORE_PARETE in programma.cpp), quello chiesto in Olanda alle case nuove.
+In una casa vecchia le pareti possono essere piu' fredde.
+Nelle prime 12 ore, o senza meteo, vale la vecchia soglia del 65%.
+
+PRESSIONE: ogni ora lo SCD41 riceve la pressione dell'aria da Open-Meteo,
+perche' la CO2 letta cambia di circa l'1% ogni 10 hPa. Se manca da
+6 ore si usa quella tipica per l'altitudine.
+
+STATO: la versione precedente si e' compilata con le librerie vere il 24/12/2026.
+Questa ha cinque schermate invece di sette (Status e' nel menu) e aggiunge: avviso "Charge soon", percentuale nel simbolo della batteria
+(stimata mentre carica), numeri arrotondati, ora dell'ultimo aggiornamento,
+qualita' dell'aria esterna a parole (classi UBA per le polveri), ora consigliata
+per aprire in estate, menu dalla schermata principale, tocchi mai persi,
+calibrazione annullata se l'aria non e' esterna, riavvio automatico,
+sensore SHT45 per temperatura e umidita', aggiornamento da internet.
+E' provata solo al computer con librerie simulate.
+Premi Verifica prima di caricarla. Non e' ancora stata provata su una scheda.
+Se la compilazione da' un errore, copia il messaggio completo.
+
+CARATTERI: Inter e Inter Display, (c) The Inter Project Authors,
+licenza SIL Open Font License 1.1 (https://openfontlicense.org).

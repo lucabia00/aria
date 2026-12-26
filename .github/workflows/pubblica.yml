@@ -1,0 +1,53 @@
+# A ogni modifica compila il firmware con le librerie vere e lo mette sulla pagina da cui il monitor si aggiorna.
+# Se la compilazione non riesce non viene pubblicato niente.
+name: Compila e pubblica
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compila:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Scheda e librerie
+        run: |
+          df -h /
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "GxEPD2@1.6.9" "PubSubClient@2.8" "Sensirion I2C SCD4x@1.1.0"
+      - name: Compila
+        run: >
+          arduino-cli compile --warnings default --output-dir compilato
+          --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB,CDCOnBoot=default"
+          monitor_aria
+      - name: Prepara la pagina
+        run: |
+          BOOT=$(find "$(arduino-cli config get directories.data)" -name boot_app0.bin | head -1)
+          bash strumenti/prepara.sh compilato _sito "$BOOT"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _sito
+  pubblica:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: compila
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pagina.outputs.page_url }}
+    steps:
+      - id: pagina
+        uses: actions/deploy-pages@v5
