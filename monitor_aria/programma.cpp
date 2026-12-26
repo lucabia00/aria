@@ -31,7 +31,7 @@
 #include "caratteri.h"
 #include "spento.h"
 
-#define VERSIONE "1.2"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
+#define VERSIONE "1.3"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
 
 // ---------- Collegamenti ----------
 constexpr int PIN_SDA = 42, PIN_SCL = 2;
@@ -51,11 +51,12 @@ WiFiClient rete;
 PubSubClient mqtt(rete);
 
 // ---------- Memoria che resta durante il sonno ----------
-constexpr uint32_t FIRMA = 0xA1A20011;
+constexpr uint32_t FIRMA = 0xA1A20012;
 constexpr int N_GIORNO = 288;             // 24 ore, un punto ogni 5 minuti
 constexpr int N_SETT = 168;               // 7 giorni, un punto ogni ora
-constexpr int PAGINE = 5, FONTI = 4;       // principale, temperatura, umidita', fuori, aria
+constexpr int PAGINE = 5, PIOGGIA = 1, FONTI = 4;   // principale, pioggia, 48 ore, aria dentro, aria fuori
 constexpr int STATO = 5;                  // si apre dal menu, fuori dal giro delle schermate
+constexpr int STORICO = 6, STORICI = 6;    // dal menu, voce History: temperatura, umidita' e CO2, ognuna a 24 ore e a 7 giorni
 // co2 = 0 significa "dato mancante" (monitor spento)
 // ur = SENZA_CLIMA: temperatura e umidita' escluse, falsate dal calore della ricarica
 constexpr uint8_t SENZA_CLIMA = 255;     // vale anche per "ue": dato esterno mancante
@@ -68,6 +69,8 @@ struct Meteo {
   float max, min, pm25, pm10, press; int64_t quandoPress;   // press: pressione al suolo, hPa
   int16_t prev[ORE]; uint8_t mm10[ORE], vento2[ORE], dir2[ORE];   // prossime 48 ore: decimi di grado, decimi di mm, m/s x 2, gradi / 2
   int16_t bassa[ORE], alta[ORE]; int64_t oraFascia;               // tra quali valori stanno i modelli; ora (dal 1970) del primo valore
+  uint8_t mmh10[24], nPioggia; int64_t inizioPioggia, quandoPioggia;   // decimi di mm/h ogni 5 minuti
+  float no2, o3;
   uint8_t nFonti, nPrev, codice, ora0; bool giorno;
 };
 struct Stato {
@@ -118,6 +121,8 @@ int64_t adesso() { timeval tv; gettimeofday(&tv, nullptr); return tv.tv_sec; }
 // Un orologio interno legge il pulsante ogni 10 ms, anche mentre lo schermo si aggiorna o la rete lavora
 bool premuto() { return digitalRead(PIN_TASTO) == LOW; }
 bool inUso = false;                       // qualcuno sta usando il pulsante
+bool guida = false;                       // prima schermata dopo l'accensione: mostra anche lei che cosa fa il pulsante
+bool dietroMenu = false;                  // la pagina fa da sfondo al menu
 volatile uint8_t tocchi = 0;              // pressioni non ancora gestite
 volatile bool giu = true;                 // chi sveglia la scheda e' gia' premuto: non va contato due volte
 void campionaTasto(void* = nullptr) {
@@ -627,17 +632,72 @@ bool centralina(const char* sostanza, float& v) {
   if (v < 0) v = 0;                       // vicino allo zero lo strumento puo' dare valori negativi
   return true;
 }
-void leggiPolveri() {
-  float a = 0, b = 0;
-  bool ok = strlen(imp.aria) && centralina("PM25", a);
-  if (ok) { if (!centralina("PM10", b)) b = NAN; }
-  else {
-    char url[180];
-    snprintf(url, sizeof url, "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.2f&longitude=%.2f&current=pm2_5,pm10", imp.lat, imp.lon);
-    if (!scarica(url, 1500) || !numero(dopo("\"current\":{", "\"pm2_5\":"), 0, 1000, a)) return;
-    if (!numero(dopo("\"current\":{", "\"pm10\":"), 0, 2000, b)) b = NAN;
+void leggiPolveri() {                     // misure della centralina; quello che non misura lo da' il modello europeo CAMS
+  static const char* const F[] = {"PM25", "PM10", "NO2", "O3"};
+  static const char* const K[] = {"\"pm2_5\":", "\"pm10\":", "\"nitrogen_dioxide\":", "\"ozone\":"};
+  float v[4] = {NAN, NAN, NAN, NAN};
+  bool tutti = strlen(imp.aria);
+  for (int i = 0; i < 4 && strlen(imp.aria); i++) if (!centralina(F[i], v[i])) { v[i] = NAN; tutti = false; }
+  if (!tutti && !interrotto()) {
+    char url[210];
+    snprintf(url, sizeof url, "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.2f&longitude=%.2f&current=pm2_5,pm10,nitrogen_dioxide,ozone", imp.lat, imp.lon);
+    if (scarica(url, 1500)) for (int i = 0; i < 4; i++) { float x; if (v[i] != v[i] && numero(dopo("\"current\":{", K[i]), 0, 2000, x)) v[i] = x; }
   }
-  s.m.pm25 = a; s.m.pm10 = b; s.m.quandoPm = adesso();
+  if (v[0] != v[0]) return;
+  s.m.pm25 = v[0]; s.m.pm10 = v[1]; s.m.no2 = v[2]; s.m.o3 = v[3]; s.m.quandoPm = adesso();
+}
+
+// Pioggia delle prossime 2 ore. In Olanda e dintorni il radar di Buienradar, ogni 5 minuti: righe "077|15:05", con
+// mm/h = 10^((valore - 109) / 32). Altrove, o se non risponde, Open-Meteo ogni 15 minuti, meno preciso
+bool leggiRadar() {
+  if (imp.lat < 49.6f || imp.lat > 54.7f || imp.lon < 1 || imp.lon > 9.9f || !s.oraOk) return false;
+  char url[110];
+  snprintf(url, sizeof url, "https://gpsgadget.buienradar.nl/data/raintext/?lat=%.2f&lon=%.2f", imp.lat, imp.lon);
+  if (!scarica(url, 600)) return false;
+  uint8_t mm[24] = {0}; int n = 0, primo = 0;
+  for (const char* p = risposta; p && *p && n < 24;) {
+    char* f;
+    long v = strtol(p, &f, 10); if (f == p || *f != '|' || v < 0 || v > 255) break;
+    p = f + 1;
+    long h = strtol(p, &f, 10); if (f == p || *f != ':' || h < 0 || h > 23) break;
+    p = f + 1;
+    long m = strtol(p, &f, 10); if (f == p || m < 0 || m > 59) break;
+    if (!n) primo = h * 60 + m;
+    float x = v ? powf(10, (v - 109) / 32.0f) : 0;
+    mm[n++] = x < 0.05f ? 0 : (uint8_t)fminf(lroundf(x * 10), 255);
+    p = strchr(f, '\n'); if (p) p++;
+  }
+  if (n < 18) return false;
+  time_t o = (time_t)adesso(); struct tm l;
+  localtime_r(&o, &l);
+  int d = primo - (l.tm_hour * 60 + l.tm_min);     // minuti da adesso alla prima barra, anche a cavallo della mezzanotte
+  if (d > 720) d -= 1440;
+  if (d < -720) d += 1440;
+  if (d < -30 || d > 15) return false;
+  memcpy(s.m.mmh10, mm, sizeof mm);
+  s.m.nPioggia = n;
+  s.m.inizioPioggia = (adesso() / 60 + (d > 0 ? 0 : d)) * 60;
+  return true;
+}
+bool leggiQuarti() {
+  char url[190];
+  snprintf(url, sizeof url, "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&timeformat=unixtime&minutely_15=precipitation&forecast_minutely_15=9", imp.lat, imp.lon);
+  const char* Q = "\"minutely_15\":{";
+  float v[9];
+  if (!scarica(url, 1500)) return false;
+  const char* p = dopo(Q, "\"time\":[");
+  if (!p || elenco(dopo(Q, "\"precipitation\":"), 9, 0, 100, v) < 9) return false;
+  int64_t t0 = strtoul(p, nullptr, 10);
+  if (t0 > adesso() + 1800 || t0 < adesso() - 1800) return false;
+  for (int i = 0; i < 24; i++) s.m.mmh10[i] = (uint8_t)fminf(lroundf(v[i / 3 + 1] * 40), 255);   // ogni valore e' la somma del quarto d'ora prima
+  s.m.nPioggia = 24;
+  s.m.inizioPioggia = t0;
+  return true;
+}
+bool leggiPioggia() {
+  if (!leggiRadar() && (interrotto() || !leggiQuarti())) return false;
+  s.m.quandoPioggia = adesso();
+  return true;
 }
 
 float centrale(float* v, int n) {
@@ -866,20 +926,21 @@ void usaRete() {
 // Di notte il meteo riposa: se qualcuno tocca il pulsante e il dato ha piu' di un'ora, si aggiorna in quel momento.
 // Se intanto arriva un altro tocco ci si ferma, si risponde e si riprova alla prossima pausa
 bool meteoVecchio() { return notte() && strlen(imp.ssid) && !imp.cerca && adesso() - s.m.quando > 3600; }
-bool meteoAlTocco() {                     // true = dati nuovi
+bool alTocco(bool soloPioggia) {           // true = dati nuovi
   riposaSchermo();
   velocita(VELOCE);
   const Meteo prima = s.m;
   cede = true;
   bool ok = connetti();
-  if (ok) aggiornaMeteo();
+  if (ok) { if (soloPioggia) ok = leggiPioggia(); else aggiornaMeteo(); }
   if (interrotto()) { s.m = prima; ok = false; }   // letto a meta': si tiene quello di prima
   cede = false;
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   if (!inUso) velocita(LENTO);
-  return ok && s.m.quando != prima.quando;
+  return ok && (soloPioggia || s.m.quando != prima.quando);
 }
+bool pioggiaVecchia() { return strlen(imp.ssid) && adesso() - s.m.quandoPioggia > 240; }
 
 // ---------- Schermo ----------
 uint16_t leggiUtf8(const char*& p) {
@@ -1083,10 +1144,15 @@ void testata(const char* titolo, const char* periodo = nullptr) {
     bool intera = s.pagina == 0 && dx - larghezza(F_S, ora) > x + 14;   // con un nome lungo, o nelle altre schermate, solo l'ora
     scriviDx(dx, 28, F_S, intera ? ora : ora + 8);
   }
-  for (int i = s.pagina < PAGINE ? 0 : PAGINE, px = 200 - (PAGINE * 11 + 9) / 2; i < PAGINE; i++) {   // indicatore di pagina
-    if (i == s.pagina) { display.fillRoundRect(px, 287, 16, 5, 2, GxEPD_BLACK); px += 22; }
+  if (dietroMenu) return;                 // in basso il menu scrive come si usa
+  int quante = s.pagina < PAGINE ? PAGINE : s.pagina >= STORICO ? STORICI : 0, questa = s.pagina < PAGINE ? s.pagina : s.pagina - STORICO;
+  for (int i = 0, px = 200 - (quante * 11 + 9) / 2; i < quante; i++) {   // indicatore di pagina
+    if (i == questa) { display.fillRoundRect(px, 287, 16, 5, 2, GxEPD_BLACK); px += 22; }
     else { display.fillCircle(px + 2, 289, 2, GxEPD_BLACK); px += 11; }
   }
+  // Che cosa fa qui la pressione lunga. Compare solo mentre qualcuno usa il pulsante: a riposo la schermata resta pulita
+  if (s.pagina >= STORICO) scrivi(SX, 293, F_XS, "History");
+  if (inUso || guida) scriviDx(DX, 293, F_XS, s.pagina >= STORICO ? "Hold 1 s: main page" : "Hold 1 s: menu");
 }
 
 void voce(int x, int y, const char* nome, const char* valore) {
@@ -1154,7 +1220,7 @@ Consiglio consiglia() {
     bool aiuta = est && ge < gi - 1;
     di(aiuta ? "Mould risk" : "Humid", aiuta && smog ? "Cold walls near %.0f%%, but smog" : aiuta ? "Cold walls near %.0f%%: air out" : "Cold walls near %.0f%%", fminf(ora, 99));
   } else if (est && umido) {
-    if (ge < gi - 1 && !smog) di("Open to dry", "Drier outside by %.1f g/m³", gi - ge);
+    if (ge < gi - 1 && !smog) di("Open to dry", "Drier outside");
     else if (ge < gi - 1) di("Humid", "Drier outside, but smog: keep it short");
     else di("Humid", "It is no drier outside");
   } else if (umido) di("Humid", muffa ? "Mould risk above 65%%" : "Above 70%%");
@@ -1219,12 +1285,14 @@ int gradi(int x, int y, float t) {        // intero grande, decimale piccolo
 }
 
 // ---------- Pagine ----------
-// Classi orarie dell'agenzia tedesca per l'ambiente (UBA) per le polveri; vale la peggiore delle due
+// Stessa scala della pagina "Outdoor air": conta il peggiore dei quattro. "Good" = tutti sotto la linea dell'OMS
+struct { const char *n, *cosa; float Meteo::*v; float lim; } const INQUINANTI[] = {{"PM2.5", "fine dust", &Meteo::pm25, 15}, {"PM10", "coarse dust", &Meteo::pm10, 45},
+                                                                                   {"NO₂", "traffic", &Meteo::no2, 25}, {"Ozone", "sun, traffic", &Meteo::o3, 100}};
 const char* qualitaFuori() {
-  float a = s.m.pm25, b = s.m.pm10 == s.m.pm10 ? s.m.pm10 : 0;
-  return a > 50 || b > 90 ? "Very poor" : a > 30 || b > 54 ? "Poor" : a > 15 || b > 27 ? "Moderate" : "Good";
+  float q = 0;
+  for (auto& i : INQUINANTI) if (float v = s.m.*i.v; v == v) q = fmaxf(q, v / i.lim);
+  return q > 3.3f ? "Very poor" : q > 2 ? "Poor" : q > 1 ? "Moderate" : "Good";
 }
-bool dietroMenu = false;                 // la fascia nera disturberebbe le voci del menu
 void paginaPrincipale() {
   char b[40];
   testata(imp.stanza);
@@ -1389,7 +1457,10 @@ Coppia coppia(D dentro, E2 fuori, float oraD, float oraF, int minimo, const char
   if (f) { capsula(xf, f0, f1, yf); scritte(c.yf, oraF, ema, emi, "out, "); }
   return c;
 }
+void settimanaTemperatura();
+void settimanaUmidita();
 void paginaTemperatura() {
+  if (s.vista) { settimanaTemperatura(); return; }
   testata("Temperature", s.vista ? "7 days" : "24 hours");
   Coppia c = coppia([](int i) { return s.vista ? ps(i).t10 / 10.0f : pg(i).t10 / 10.0f; },
                     [](int i) { return s.vista ? ps(i).te10 / 10.0f : raccordo(i, [](int j) { return pg(j).te10 / 10.0f; }); }, s.temp, s.m.t, 2, "°", true);
@@ -1408,6 +1479,7 @@ void paginaTemperatura() {
   } else { snprintf(b, sizeof b, "difference %.1f°", diff); scriviDx(DX, 264, F_XS, b); }
 }
 void paginaUmidita() {
+  if (s.vista) { settimanaUmidita(); return; }
   testata("Humidity", s.vista ? "7 days" : "24 hours");
   Coppia c = coppia([](int i) { return (float)(s.vista ? ps(i).ur : pg(i).ur); },
                     [](int i) { return s.vista ? (float)ps(i).ue : raccordo(i, [](int j) { return (float)pg(j).ue; }); }, s.umid, s.m.ur, 10, "%", false);
@@ -1416,18 +1488,18 @@ void paginaUmidita() {
   if (!s.climaOk) return;
   if (esterno()) {                        // dove arriverebbe l'umidita' interna aprendo la finestra
     float u = umiditaDa(s.temp, vapore(s.m.t, s.m.ur));
-    snprintf(b, sizeof b, "if open %.0f%%", u); scriviDx(DX, 262, F_XS, b);
+    snprintf(b, sizeof b, "if open %.0f%%", u); scriviDx(DX, 257, F_XS, b);
     int x = DX - larghezza(F_XS, b) - 9, y = altezza(c.q, u);
-    display.fillCircle(x, 257, 4, GxEPD_BLACK); display.fillCircle(x, 257, 2, GxEPD_WHITE);
+    display.fillCircle(x, 252, 4, GxEPD_BLACK); display.fillCircle(x, 252, 2, GxEPD_WHITE);
     display.fillCircle(c.xd, y, 4, GxEPD_BLACK); display.fillCircle(c.xd, y, 2, GxEPD_WHITE);
   }
-  snprintf(b, sizeof b, "dew point %.1f°", decimi(rugiadaDa(s.temp, s.umid))); scriviDx(DX, 278, F_XS, b);
+  snprintf(b, sizeof b, "dew point %.1f°", decimi(rugiadaDa(s.temp, s.umid))); scriviDx(DX, 272, F_XS, b);
 }
 void paginaFuori() {                      // prossime 48 ore: temperatura con la sua incertezza, pioggia, vento
   char b[40];
   testata("Next 48 hours");
   int salto = s.m.nPrev ? (int)(adesso() / 3600 - s.m.inizio / 3600) : ORE, n = ORE - salto;
-  if (!esterno() || n < 12) { scriviC(200, 150, F_S, strlen(imp.ssid) ? "Waiting for outdoor data" : "Set up Wi-Fi: hold 1 s on the main page"); return; }
+  if (!esterno() || n < 12) { scriviC(200, 150, F_S, strlen(imp.ssid) ? "Waiting for outdoor data" : "Set up Wi-Fi: hold 1 s, then Wi-Fi setup"); return; }
   const int x0 = SX + 28, w = DX - x0, y0 = 50, h = 84, base = 172;
   int df = (int)(adesso() / 3600 - s.m.oraFascia), nf = df >= 0 && df < 12 ? ORE - df : 0;      // fascia: quante ore restano
   if (nf > n) nf = n;
@@ -1483,48 +1555,88 @@ void paginaFuori() {                      // prossime 48 ore: temperatura con la
   scrivi(x0, 222, F_XS, "now");
   snprintf(b, sizeof b, "%.1f mm", mm / 10.0f); voce(SX, 243, "Rain", b);
   snprintf(b, sizeof b, "%.0f m/s", vento / 2.0f); voce(142, 243, "Peak wind", b);
-  char d[12] = "--";
-  if (polveri() && s.m.pm10 == s.m.pm10) snprintf(d, sizeof d, "%.0f", s.m.pm10);
-  if (polveri()) snprintf(b, sizeof b, "%.0f / %s", s.m.pm25, d); else snprintf(b, sizeof b, "--");
-  voce(268, 243, "PM2.5 / PM10", b);
+  float tmi = 99, tma = -99;
+  int domani = 24 - (s.m.ora0 + salto) % 24;      // tra quante ore e' mezzanotte
+  for (int i = domani; i < n && i < domani + 24; i++) { tmi = fminf(tmi, T(i)); tma = fmaxf(tma, T(i)); }
+  if (tma < tmi) snprintf(b, sizeof b, "--"); else intervallo(b, sizeof b, tmi, tma);
+  voce(268, 243, "Tomorrow", b);
 }
-void paginaSettimana() {                  // un punto per ogni ora: piu' e' grande, piu' CO2 c'era
-  char b[24];
-  testata("Air", "CO₂, 7 days");
-  if (!s.oraOk || !s.nSett) { scriviC(200, 150, F_S, s.oraOk ? "The first dot appears after one hour" : "Set up Wi-Fi: this page needs the time"); return; }
+// Un punto per ogni ora degli ultimi 7 giorni: piu' e' grande, piu' il valore e' alto. "prende" lo legge, falso = manca
+struct Settimana { int n; float mediana, mi, ma; };
+template <class P, class R>
+Settimana settimana(const char* titolo, const char* sotto, P prende, R raggio) {
+  Settimana w = {0, 0, 9999, -9999};
+  testata(titolo, sotto);
+  if (!s.oraOk || !s.nSett) { scriviC(200, 150, F_S, s.oraOk ? "The first dot appears after one hour" : "Set up Wi-Fi: this page needs the time"); return w; }
   const int x0 = 62, y0 = 58;
   static const char* const G[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
   time_t fine = (time_t)adesso() - s.nSomma * CICLO_SECONDI; struct tm l;
   localtime_r(&fine, &l);
   long oggi = giorni(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday);
-  int gs = l.tm_wday;
-  static uint16_t v[N_SETT]; int n = 0, oltre = 0, picco = 0;
-  for (int r = 0; r < 7; r++) scrivi(SX, y0 + r * 23 + 5, F_XS, G[(gs + 1 + r) % 7]);
+  for (int r = 0; r < 7; r++) scrivi(SX, y0 + r * 23 + 5, F_XS, G[(l.tm_wday + 1 + r) % 7]);
+  static float v[N_SETT];
+  for (int i = 0; i < s.nSett; i++) {     // in ordine, per la mediana
+    float x;
+    if (!ps(i).media || !prende(ps(i), x)) continue;
+    int k = w.n++; while (k && v[k - 1] > x) { v[k] = v[k - 1]; k--; }
+    v[k] = x;
+  }
+  if (w.n) { w.mediana = v[w.n / 2]; w.mi = v[0]; w.ma = v[w.n - 1]; }
   for (int i = 0; i < s.nSett; i++) {
-    Ora o = ps(i);
-    if (!o.media) continue;
+    float x;
+    if (!ps(i).media || !prende(ps(i), x)) continue;
     time_t q = fine - (time_t)(s.nSett - 1 - i) * 3600 - 1800;        // a meta' dell'ora misurata
     localtime_r(&q, &l);
     int r = 6 - (int)(oggi - giorni(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday));
-    int k = n++; while (k && v[k - 1] > o.media) { v[k] = v[k - 1]; k--; }      // in ordine, per la mediana
-    v[k] = o.media;
-    if (o.media >= 1000) oltre++;
-    if (o.picco > picco) picco = o.picco;
     if (r < 0) continue;
-    float e = o.media > 420 ? o.media - 420 : 0, g = sqrtf(e / 1000) * 6.6f;
+    float g = raggio(x, w);
     disco(x0 + l.tm_hour * 13.6f, y0 + r * 23, g < 0.6f ? 0.6f : g > 6.4f ? 6.4f : g);
   }
+  char b[8];
   for (int o = 0; o < 24; o += 6) { snprintf(b, sizeof b, "%02d", o); scriviC(x0 + o * 13.6f, 220, F_XS, b); }
   scriviC(x0 + 23 * 13.6f, 220, F_XS, "23");
-  if (n) snprintf(b, sizeof b, "%u ppm", decine(v[n / 2])); else snprintf(b, sizeof b, "--");
-  voce(SX, 243, "Median", b);
+  return w;
+}
+float traEstremi(float v, const Settimana& w, float minimo) {   // dal piu' basso al piu' alto della settimana, almeno "minimo" di differenza
+  float d = w.ma - w.mi, m = w.mi;
+  if (d < minimo) { m -= (minimo - d) / 2; d = minimo; }
+  return 1 + (v - m) / d * 5.2f;
+}
+void paginaSettimana() {
+  char b[24];
+  Settimana w = settimana("CO₂", "7 days", [](const Ora& o, float& x) { x = o.media; return true; },
+                          [](float v, const Settimana&) { return sqrtf((v > 420 ? v - 420 : 0) / 1000) * 6.6f; });
+  if (!w.n) return;
+  int oltre = 0, picco = 0;
+  for (int i = 0; i < s.nSett; i++) { if (ps(i).media >= 1000) oltre++; if (ps(i).picco > picco) picco = ps(i).picco; }
+  snprintf(b, sizeof b, "%u ppm", decine((int)w.mediana)); voce(SX, 243, "Median", b);
   snprintf(b, sizeof b, "%u ppm", decine(picco)); voce(150, 243, "Highest", b);
   snprintf(b, sizeof b, "%d h", oltre); voce(290, 243, "Over 1000", b);
+}
+void settimanaTemperatura() {
+  char b[24];
+  Settimana w = settimana("Temperature", "inside, 7 days", [](const Ora& o, float& x) { x = o.t10 / 10.0f; return o.ur != SENZA_CLIMA; },
+                          [](float v, const Settimana& w) { return traEstremi(v, w, 3); });
+  if (!w.n) return;
+  snprintf(b, sizeof b, "%.1f°", decimi(w.mi)); voce(SX, 243, "Lowest", b);
+  snprintf(b, sizeof b, "%.1f°", decimi(w.mediana)); voce(150, 243, "Median", b);
+  snprintf(b, sizeof b, "%.1f°", decimi(w.ma)); voce(290, 243, "Highest", b);
+}
+void settimanaUmidita() {
+  char b[24];
+  Settimana w = settimana("Humidity", "inside, 7 days", [](const Ora& o, float& x) { x = o.ur; return o.ur != SENZA_CLIMA; },
+                          [](float v, const Settimana& w) { return traEstremi(v, w, 15); });
+  if (!w.n) return;
+  int oltre = 0;
+  for (int i = 0; i < s.nSett; i++) if (ps(i).media && ps(i).ur != SENZA_CLIMA && ps(i).ur > 60) oltre++;
+  snprintf(b, sizeof b, "%.0f%%", w.mi); voce(SX, 243, "Lowest", b);
+  snprintf(b, sizeof b, "%.0f%%", w.ma); voce(150, 243, "Highest", b);
+  snprintf(b, sizeof b, "%d h", oltre); voce(290, 243, "Over 60%", b);
 }
 void paginaAria() {
   if (s.vista) { paginaSettimana(); return; }
   char b[40];
-  testata("Air", "CO₂, 24 hours");
+  testata("CO₂", "24 hours");
   int alto = riassumi().ma;
   auto Xp = [](float v) { return SX + (int)lroundf((v < 400 ? 0 : v > 2000 ? 1600 : v - 400) * (DX - SX) / 1600); };
   if (s.co2) snprintf(b, sizeof b, "%u", decine(s.co2)); else snprintf(b, sizeof b, "--");
@@ -1567,9 +1679,113 @@ void paginaAria() {
   } else { scriviC(fine, 257, F_XS, "now"); scrivi(SX, 257, F_XS, "24 hours ago"); }
 }
 
+// ---------- Pagine su adesso ----------
+void riga(int y, const char* nome, const char* valore, float quota) {
+  scrivi(SX, y, F_S, nome); scriviDx(DX, y, F_T, valore);
+  barra(SX, y + 9, DX - SX, 16, quota);
+}
+void paginaStanza() {                     // quello che non si sente, e quanto manca al limite
+  char b[40], d[24];
+  testata("Indoor air", "now");
+  auto X = [](float q) { return SX + (int)lroundf((q < 0 ? 0 : q > 1 ? 1 : q) * (DX - SX)); };
+  auto limite = [&](int y, float q, const char* t, bool pieno) {   // sulla parte piena la tacca resta visibile
+    int x = X(q);
+    if (pieno) display.fillRect(x - 3, y + 11, 7, 12, GxEPD_WHITE);
+    display.fillRect(x - 1, y + 4, 3, 26, GxEPD_BLACK);
+    int w = larghezza(F_XS, t) / 2; if (x + w > DX) x = DX - w;
+    scriviC(x, y + 44, F_XS, t);
+  };
+  int y = 66;
+  if (s.co2) snprintf(b, sizeof b, "%u ppm", decine(s.co2)); else snprintf(b, sizeof b, "--");
+  riga(y, "CO₂", b, s.co2 ? (s.co2 - 400) / 1600.0f : 0);
+  int m = minutiA(1000);
+  if (m >= 0) { tempo(d, sizeof d, m); snprintf(b, sizeof b, "1000 in %s", d); } else snprintf(b, sizeof b, "1000");
+  limite(y, 0.375f, b, s.co2 >= 1000);
+
+  y = 138;
+  if (s.climaOk) snprintf(b, sizeof b, "%.0f%%", s.umid); else snprintf(b, sizeof b, "--");
+  riga(y, "Humidity", b, s.climaOk ? s.umid / 100 : 0);
+  display.fillRect(X(0.4f), y + 29, X(0.6f) - X(0.4f) + 1, 2, GxEPD_BLACK);
+  display.fillRect(X(0.4f), y + 26, 2, 5, GxEPD_BLACK); display.fillRect(X(0.6f) - 1, y + 26, 2, 5, GxEPD_BLACK);
+  scriviC(X(0.5f), y + 44, F_XS, "comfort");
+  bool est = esterno() && s.climaOk;
+  if (est) {                              // dove arriverebbe aprendo la finestra
+    float u = umiditaDa(s.temp, vapore(s.m.t, s.m.ur));
+    int x = X(u / 100); if (x < SX + 9) x = SX + 9; if (x > DX - 9) x = DX - 9;
+    display.fillCircle(x, y + 17, 5, GxEPD_BLACK); display.fillCircle(x, y + 17, 3, GxEPD_WHITE);
+    int xt = x; if (abs(xt - X(0.5f)) < 52) xt = x < X(0.5f) ? X(0.5f) - 52 : X(0.5f) + 52;
+    if (xt < SX + 20) xt = SX + 20;
+    if (xt > DX - 20) xt = DX - 20;
+    scriviC(xt, y + 44, F_XS, "if open");
+  }
+
+  y = 210;                                // la parete non si misura: si stima dalle temperature dentro e fuori
+  float u = est ? pareti(s.temp, s.umid, s.m.t) : 0;
+  if (est) snprintf(b, sizeof b, "%.0f%%", u); else snprintf(b, sizeof b, "--");
+  riga(y, "Humidity on a cold wall, estimated", b, u / 100);
+  limite(y, 0.8f, "mould from 80%", u >= 79);
+}
+bool pioggiaNo = false;                   // ultima lettura non riuscita
+int etaPioggia() { return s.m.nPioggia ? (int)((adesso() - s.m.inizioPioggia) / 300) : 99; }   // quante barre sono gia' passate
+void paginaPioggia() {                    // prossime 2 ore, una barra ogni 5 minuti
+  char b[24];
+  testata("Rain", "next 2 hours");
+  int e = etaPioggia(), n = s.m.nPioggia - e;
+  if (!strlen(imp.ssid)) { scriviC(200, 150, F_S, "Set up Wi-Fi: hold 1 s, then Wi-Fi setup"); return; }
+  if (e < 0 || n < 12) { scriviC(200, 150, F_S, pioggiaNo ? "No answer from the rain radar" : "Reading the rain radar"); return; }
+  const int x0 = 44, w = DX - x0, base = 192, h = 128;
+  int ma = 0, prima = -1, dopo = -1, somma = 0;
+  for (int i = 0; i < n; i++) if (int v = s.m.mmh10[e + i]) { if (v > ma) ma = v; if (prima < 0) prima = i; dopo = i; somma += v; }
+  static const int TACCHE[][2] = {{10, 25}, {25, 50}, {50, 100}, {100, 250}};
+  int k = 0; while (k < 3 && ma > TACCHE[k][1] * 13 / 10) k++;
+  float scala = h / (TACCHE[k][1] * 1.3f);
+  if (ma) scrivi(SX, 58, F_XS, "mm/h"); else scriviC(x0 + w / 2, 124, F_M, "No rain");
+  if (ma) for (int t : TACCHE[k]) {
+    int y = base - (int)lroundf(t * scala);
+    puntini(x0, y, w);
+    snprintf(b, sizeof b, t % 10 ? "%.1f" : "%.0f", t / 10.0f); scriviDx(x0 - 7, y + 5, F_XS, b);
+  }
+  auto X = [&](int i) { return x0 + i * w / n; };
+  time_t q = (time_t)(s.m.inizioPioggia + e * 300); struct tm l;
+  for (int i = 0; i < n; i++) {
+    int a = (int)lroundf(s.m.mmh10[e + i] * scala); if (a > h) a = h; if (a < 2) a = 2;
+    display.fillRect(X(i) + 1, base - a, X(i + 1) - X(i) - 3, a, GxEPD_BLACK);
+    time_t z = q + i * 300; localtime_r(&z, &l);
+    if (i && (l.tm_min % 30 || i < 3 || i > n - 2)) continue;
+    snprintf(b, sizeof b, "%02d:%02d", l.tm_hour, l.tm_min); scriviC(i ? X(i) + 5 : x0 + 16, 212, F_XS, b);
+  }
+  auto ora = [&](int i) { time_t z = q + i * 300; localtime_r(&z, &l); snprintf(b, sizeof b, "%02d:%02d", l.tm_hour, l.tm_min); };
+  if (ma) {
+  if (!prima) snprintf(b, sizeof b, "now"); else ora(prima);
+  voce(SX, 243, "Starts", b);
+  if (dopo == n - 1) snprintf(b, sizeof b, "later"); else ora(dopo + 1);
+  voce(108, 243, "Ends", b);
+  snprintf(b, sizeof b, !somma || somma > 1190 ? "%.0f mm" : "%.1f mm", somma / 120.0f); voce(200, 243, "Total", b);
+  }
+  int o = (int)(adesso() / 3600 - s.m.inizio / 3600);
+  if (s.m.nPrev && o >= 0 && o < ORE) snprintf(b, sizeof b, "%.0f m/s", s.m.vento2[o] / 2.0f); else snprintf(b, sizeof b, "--");
+  voce(ma ? 302 : SX, 243, "Wind", b);
+}
+void paginaInquinanti() {                 // la stessa linea e' il limite giornaliero dell'OMS per tutti e quattro
+  testata("Outdoor air", "now");
+  if (!polveri()) { scriviC(200, 150, F_S, strlen(imp.ssid) ? "Waiting for outdoor data" : "Set up Wi-Fi: hold 1 s, then Wi-Fi setup"); return; }
+  const int xb = 104, wb = 220, lim = xb + wb * 3 / 4;
+  scriviC(lim, 57, F_XS, "WHO limit"); scriviDx(DX, 57, F_XS, "µg/m³");
+  for (int i = 0; i < 4; i++) {
+    int y = 74 + i * 48; char b[12];
+    auto& r = INQUINANTI[i]; float v = s.m.*r.v; bool c = v == v;
+    scrivi(SX, y + 8, F_T, r.n); scrivi(SX, y + 24, F_XS, r.cosa);
+    barra(xb, y, wb, 18, c ? v / r.lim * 0.75f : 0);
+    if (c && v >= r.lim * 0.98f) display.fillRect(lim - 3, y + 2, 7, 14, GxEPD_WHITE);
+    if (c) snprintf(b, sizeof b, "%.0f", v); else snprintf(b, sizeof b, "--");
+    scriviDx(DX, y + 16, F_M, b);
+  }
+  display.fillRect(lim - 1, 63, 3, 180, GxEPD_BLACK);
+}
+
 void paginaStato() {
   char b[40], d[32];
-  testata("Status");
+  testata("Status", "version " VERSIONE);
   int pc = livello(), gg = giorniRimasti();
   snprintf(b, sizeof b, "%d%%", pc);
   int x = scrivi(SX - 2, 90, F_L, b);
@@ -1596,8 +1812,8 @@ void paginaStato() {
   if (esterno()) snprintf(b, sizeof b, "%d of %d sources, ±%.1f°", s.m.nFonti, attive, s.m.scarto); else snprintf(b, sizeof b, "None");
   riga(216, "Outdoor data", b);
   display.drawFastHLine(SX, 228, DX - SX, GxEPD_BLACK);
-  scrivi(SX, 248, F_XS, "Tap: main page · Hold 1 s: menu");
-  scrivi(SX, 266, F_XS, "On charts, hold 1 s: 7 days · Anywhere, 4 s: turn off");
+  scrivi(SX, 250, F_XS, "Tap: main page");
+  scrivi(SX, 268, F_XS, "Hold 4 s: turn off");
 }
 
 void paginaAvviso(const char* avviso) {
@@ -1607,11 +1823,15 @@ void paginaAvviso(const char* avviso) {
 }
 
 void contenuto() {
+  s.vista = s.pagina >= STORICO && (s.pagina - STORICO) % 2;
   switch (s.pagina) {
-    case 1: paginaTemperatura(); break;
-    case 2: paginaUmidita(); break;
-    case 3: paginaFuori(); break;
-    case 4: paginaAria(); break;
+    case PIOGGIA: paginaPioggia(); break;
+    case 2: paginaFuori(); break;
+    case 3: paginaStanza(); break;
+    case 4: paginaInquinanti(); break;
+    case STORICO: case STORICO + 1: paginaTemperatura(); break;
+    case STORICO + 2: case STORICO + 3: paginaUmidita(); break;
+    case STORICO + 4: case STORICO + 5: paginaAria(); break;
     case STATO: paginaStato(); break;
     default: paginaPrincipale();
   }
@@ -2203,9 +2423,9 @@ void paginaFilo() {
   dietroMenu = false;
   s.pagina = prima;
   static const uint8_t TRAMA[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-  display.fillRect(0, 0, 186, 223, GxEPD_WHITE);
-  for (int y = 0; y < 300; y++) for (int x = y < 223 ? 186 : 0; x < 400; x++) {
-    float t = std::max((x - 185) / 95.0f, (y - 222) / 30.0f);
+  display.fillRect(0, 0, 186, 300, GxEPD_WHITE);
+  for (int y = 0; y < 300; y++) for (int x = 186; x < 400; x++) {
+    float t = (x - 185) / 95.0f;
     if (TRAMA[y & 3][x & 3] >= (t > 1 ? 8 : t * 8)) display.drawPixel(x, y, GxEPD_WHITE);
   }
   constexpr int FX = 26, PASSO = 34;      // FX = centro del pulsante, visto da davanti
@@ -2224,6 +2444,9 @@ void paginaFilo() {
     scrivi(48, y - 11, F_XS, n);
     y += 16;
   }
+  const char* come = "Tap: next · Hold 1 s: select";
+  display.fillRect(0, 280, SX + larghezza(F_XS, come) + 8, 20, GxEPD_WHITE);
+  scrivi(SX, 293, F_XS, come);
 }
 int scegli() {                            // tocco: voce dopo; 1 secondo: sceglie; -1 = nessuna scelta per 25 secondi
   tocchi = 0;
@@ -2243,26 +2466,28 @@ int scegli() {                            // tocco: voce dopo; 1 secondo: scegli
 }
 bool reteNuova = false;
 void menu(uint32_t t0, int sotto) {       // t0 = inizio della pressione che lo ha aperto, sotto = pagina che resta dietro
-  static const char* const VOCI[] = {"Status", "Wi-Fi setup", "Turn off", "Calibrate", "Update", "Back"};
+  static const char* const VOCI[] = {"History", "Status", "Wi-Fi setup", "Turn off", "Calibrate", "Update", "Back"};
   static const char* const CONFERMA[] = {"Back", "Start"};
-  filo = {VOCI, 6, 0, sotto, {nullptr, nullptr}};
+  filo = {VOCI, 7, 0, sotto, {nullptr, nullptr}};
   mostra(paginaFilo, false);
   while (premuto() && millis() - t0 < 4000) delay(15);
   if (premuto()) { spegni(); return; }    // 4 secondi: spegne, come nelle altre schermate
+  enum { M_STORICO, M_STATO, M_RETE, M_SPEGNI, M_CALIBRA, M_AGGIORNA, M_INDIETRO };   // nell'ordine di VOCI
   int v = scegli();
-  if (v == 3) {                           // la calibrazione va fatta solo all'aperto: si chiede conferma
+  if (v == M_CALIBRA) {                   // la calibrazione va fatta solo all'aperto: si chiede conferma
     filo = {CONFERMA, 2, 0, sotto, {"Take it outdoors first.", "It needs 4 minutes there."}};
     mostra(paginaFilo, false);
     rilascia();
     v = scegli();
-    if (v >= 0) v = v == 1 ? 3 : 5;       // 5 = Back
+    if (v >= 0) v = v == 1 ? M_CALIBRA : M_INDIETRO;
   }
+  if (v < 0 || v == M_INDIETRO) s.pagina = sotto < PAGINE ? sotto : 0;   // si torna dove si era
   if (v < 0) return;
-  if (v == 0) { s.pagina = STATO; disegna(); }
-  else if (v == 1) { rilascia(); reteNuova = portale(); }
-  else if (v == 2) spegni();
-  else if (v == 3) calibra();
-  else if (v == 4) aggiorna();
+  if (v == M_STORICO || v == M_STATO) { s.pagina = v == M_STATO ? STATO : STORICO; disegna(); }
+  else if (v == M_RETE) { rilascia(); reteNuova = portale(); }
+  else if (v == M_SPEGNI) spegni();
+  else if (v == M_CALIBRA) calibra();
+  else if (v == M_AGGIORNA) aggiorna();
   rilascia();
   tocchi = 0;
 }
@@ -2276,8 +2501,16 @@ void gestisciTasto(bool sveglia) {        // resta attento per 20 secondi; svegl
   while (millis() - ultimo < RESTA_PRONTO) {
     if (!primo && !premuto() && !tocchi) {
       if (millis() - ultimo > 4000 && adesso() >= s.prossimo) break;   // e' ora di misurare
+      if (s.pagina == PIOGGIA && millis() - ultimo > 700 && !pioggiaNo && !inMisura && pioggiaVecchia()) {   // il radar si legge aprendo la pagina
+        bool ok = alTocco(true);
+        if (tocchi || premuto()) continue;
+        pioggiaNo = !ok;
+        disegna();
+        ultimo = millis();
+        continue;
+      }
       if (millis() - ultimo > SCHERMO_PRONTO && !provato && !inMisura && meteoVecchio()) {
-        if (meteoAlTocco()) disegna();
+        if (alTocco(false)) disegna();
         else if (!tocchi && !premuto()) provato = true;
         continue;
       }
@@ -2290,15 +2523,20 @@ void gestisciTasto(bool sveglia) {        // resta attento per 20 secondi; svegl
     uint8_t n = tocchi; tocchi = 0;       // tocchi arrivati mentre lo schermo si aggiornava: si contano tutti
     if (primo && sveglia) n++;
     primo = false;
-    if (!premuto()) s.pagina = s.pagina == STATO ? 0 : (s.pagina + (n ? n : 1)) % PAGINE;
-    else if (s.pagina == 0 || s.pagina == STATO) {
+    pioggiaNo = false;
+    if (!premuto()) {
+      if (!n) n = 1;
+      if (s.pagina >= STORICO) { int k = s.pagina - STORICO + n; s.pagina = k < STORICI ? STORICO + k : 0; }   // dopo l'ultima si torna alla principale
+      else s.pagina = s.pagina == STATO ? 0 : (s.pagina + n) % PAGINE;
+    }
+    else if (s.pagina < STORICO) {
       int sotto = s.pagina;
       s.pagina = 0;
       menu(t0, sotto);
-      if (s.pagina == STATO) { s.cicliPagina = 0; ultimo = millis(); continue; }   // gia' disegnata
+      if (s.pagina >= STATO) { s.cicliPagina = 0; ultimo = millis(); continue; }   // gia' disegnata
     }
     else {                                // si vede subito, senza aspettare il rilascio
-      if (s.pagina == 1 || s.pagina == 2 || s.pagina == 4) { s.vista = !s.vista; disegna(); }
+      s.pagina = 0; s.cicliPagina = 0; disegna();
       while (premuto() && millis() - t0 < 4000) delay(15);
       if (premuto()) { spegni(); s.pagina = 0; }   // se torna, il pulsante e' bloccato da qualcosa
       else { tocchi = 0; ultimo = millis(); continue; }
@@ -2438,7 +2676,7 @@ void setup() {
     sveglia(!s.scdOk ? "CO₂ sensor not responding" : s.reteOk ? "Ready" : "Wi-Fi not reachable");
     delay(s.reteOk ? 700 : 2000);
   }
-  if (!tuttiDormono() && meteoVecchio()) meteoAlTocco();   // tocco arrivato durante la misura, o rete assente poco fa
+  if (!tuttiDormono() && meteoVecchio()) alTocco(false);   // tocco arrivato durante la misura, o rete assente poco fa
   eraNotte = notte();
   bool buio = tuttiDormono();
   if (mattina) s.parziali = 0;            // schermo ripulito prima che qualcuno lo guardi
@@ -2446,6 +2684,7 @@ void setup() {
   s.cicliDaDisegno++;
   bool torna = s.pagina != 0 && ++s.cicliPagina >= RITORNO_CICLI;   // torna alla principale
   if (torna) { s.pagina = 0; s.cicliPagina = 0; }
+  guida = avvio;
   if (avvio || torna || mattina) disegna();
   else if (!buio && (s.oraOk || s.cicliDaDisegno >= 6 || abs((int)s.co2 - (int)s.mostratoCo2) >= 15 ||
       fabsf(s.temp - s.mostratoTemp) >= 0.2f || !s.scdOk)) disegna();

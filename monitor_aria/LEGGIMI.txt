@@ -25,8 +25,8 @@ pubblica su https://lucabia00.github.io/aria/ . Da li' si fa la prima
 installazione con un computer, Chrome o Edge e un cavo USB-C dati.
 I punti da 1 a 5 servono solo a chi vuole compilarlo da se'.
 
-AGGIORNARE: dopo la prima volta il cavo non serve. 1 secondo sulla
-principale, voce Update: se c'e' una versione diversa la mostra, e 1
+AGGIORNARE: dopo la prima volta il cavo non serve. 1 secondo su una
+pagina, voce Update: se c'e' una versione diversa la mostra, e 1
 secondo la installa. Serve almeno il 30% di batteria. Le impostazioni e
 lo storico restano. Un file interrotto, danneggiato o non nostro viene
 rifiutato e non cambia niente. Se la versione nuova si blocca al primo
@@ -41,8 +41,10 @@ l'immagine non compare o e' sbiadita, stacca la corrente e prova
 PULSANTE: collega il filo giallo (SCK) e il nero (GND) del cavetto
 uSup-SPI a due piedini del pulsante che si toccano solo premendo.
    Tocco: pagina successiva.
-   1 secondo sui grafici: 24 ore / 7 giorni.
-   1 secondo sulla principale: menu (Status, Wi-Fi, spegnimento, CO2, Update).
+   1 secondo: menu (History, Status, Wi-Fi, spegnimento, CO2, Update).
+   Nel menu: tocco per scorrere, 1 secondo per scegliere.
+   Nello storico (History): tocco per scorrere, 1 secondo per uscire.
+   In basso a destra lo schermo scrive che cosa fa 1 secondo.
    4 secondi su qualsiasi pagina: spegne.
    3 secondi da spento: accende (cosi' in borsa non parte da solo).
 Senza pulsante il monitor funziona lo stesso, sulla pagina principale.
@@ -59,7 +61,7 @@ PIU' RETI: il monitor ricorda le ultime 5 reti, ognuna con password,
 nome della stanza, posizione e stazioni meteo. Se quella in uso non
 risponde cerca le altre e passa da solo a quella che trova, entro
 mezz'ora; per farlo subito spegnilo e riaccendilo.
-Per aggiungere una rete nuova: 1 secondo sulla principale, Wi-Fi setup.
+Per aggiungere una rete nuova: 1 secondo, poi Wi-Fi setup.
 Per una rete gia' usata la password si puo' lasciare vuota.
 
 POSIZIONE: quando imposti il Wi-Fi, cambia rete o lo riaccendi, il monitor cerca da solo
@@ -94,8 +96,12 @@ e ne fa la media, scartando un valore anomalo:
    - Open-Meteo, che da' anche previsioni e pioggia
    - MET Norway: funziona solo se scrivi la tua email nella pagina
      del Wi-Fi
-Polveri sottili: centralina Luchtmeetnet entro 20 km (12 citta' olandesi,
-per L'Aia Rebecquestraat); altrove Open-Meteo Air Quality (modello CAMS).
+Aria fuori (PM2.5, PM10, NO2, ozono): centralina Luchtmeetnet entro
+20 km (12 citta' olandesi, per L'Aia Rebecquestraat); quello che manca
+arriva da Open-Meteo Air Quality (modello CAMS). La linea "WHO limit" e'
+una media giornaliera, i valori sono dell'ultima ora.
+Pioggia nelle 2 ore: radar di Buienradar, un valore ogni 5 minuti, letto
+quando si apre la pagina. Se non risponde, Open-Meteo ogni 15 minuti.
 Dopo 3 ore senza dati il valore esterno sparisce.
 Fonti: Buienradar.nl (https://www.buienradar.nl), Luchtmeetnet/RIVM,
 Open-Meteo.com (CC BY 4.0), MET Norway, NOAA AWC, CAMS, beaconDB,
@@ -122,10 +128,9 @@ PRESSIONE: ogni ora lo SCD41 riceve la pressione dell'aria da Open-Meteo,
 perche' la CO2 letta cambia di circa l'1% ogni 10 hPa. Se manca da
 6 ore si usa quella tipica per l'altitudine.
 
-STATO: versione 1.2. Cinque pagine: principale, temperatura, umidita',
-prossime 48 ore, aria. Temperatura e umidita' mostrano a destra adesso,
-massima e minima; la pagina 48 ore ha pioggia, vento e la fascia di
-incertezza tra quattro modelli meteo; aria a 7 giorni ha un punto per ora.
+STATO: versione 1.3. Cinque pagine: principale, pioggia nelle 2 ore,
+prossime 48 ore, aria dentro, aria fuori. Lo storico e' nel menu, voce
+History: temperatura, umidita' e CO2, ognuna a 24 ore e a 7 giorni.
 GitHub la compila con le librerie vere a ogni modifica. Il comportamento
 e' stato provato solo in simulazione: non ancora su una scheda.
 

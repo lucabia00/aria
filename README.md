@@ -4,7 +4,7 @@ Monitor dell'aria di casa con schermo e-ink: CO₂, temperatura e umidità dentr
 Scheda LaskaKit ESPink v3.6 (ESP32-S3), sensori SCD41 e SHT45.
 
 - **Prima installazione:** da un computer con Chrome o Edge, su https://lucabia00.github.io/aria/
-- **Aggiornamenti:** sul monitor, 1 secondo sulla pagina principale e poi Update.
+- **Aggiornamenti:** sul monitor, tieni premuto 1 secondo e scegli Update.
 
 ## Pubblicare una versione nuova
 
