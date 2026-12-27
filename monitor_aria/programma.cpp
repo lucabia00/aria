@@ -31,7 +31,7 @@
 #include "caratteri.h"
 #include "spento.h"
 
-#define VERSIONE "1.3"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
+#define VERSIONE "1.4"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
 
 // ---------- Collegamenti ----------
 constexpr int PIN_SDA = 42, PIN_SCL = 2;
@@ -726,6 +726,7 @@ void aggiornaMeteo() {                    // con il Wi-Fi gia' acceso
       s.m.quando = adesso();
     }
   }
+  leggiPioggia();                         // per la principale: una volta all'ora, insieme al resto
   if (om.ok && adesso() / 3600 - s.m.oraFascia >= 3) leggiModelli();
   if (!s.m.quandoPm || adesso() - s.m.quandoPm > 3 * 3600 - 300) leggiPolveri();
 }
@@ -1293,6 +1294,19 @@ const char* qualitaFuori() {
   for (auto& i : INQUINANTI) if (float v = s.m.*i.v; v == v) q = fmaxf(q, v / i.lim);
   return q > 3.3f ? "Very poor" : q > 2 ? "Poor" : q > 1 ? "Moderate" : "Good";
 }
+int etaPioggia() { return s.m.nPioggia ? (int)((adesso() - s.m.inizioPioggia) / 300) : 99; }   // quante barre sono gia' passate
+bool quandoPiove(char* b, size_t n, bool& piove) {   // prima pioggia nelle ore lette: quando inizia o, se piove gia', quando smette
+  int e = etaPioggia(), i = e;
+  if (e < 0 || e > 18 || s.m.nPioggia - e < 4) return false;   // letta da piu' di un'ora e mezza: non vale piu'
+  while (i < s.m.nPioggia && !s.m.mmh10[i]) i++;
+  if (i == s.m.nPioggia) return false;
+  piove = i == e;
+  if (piove) while (i < s.m.nPioggia && (s.m.mmh10[i] || (i + 1 < s.m.nPioggia && s.m.mmh10[i + 1]))) i++;   // 5 minuti asciutti non sono una fine
+  if (i == s.m.nPioggia) { snprintf(b, n, "later"); return true; }
+  time_t z = (time_t)(s.m.inizioPioggia + i * 300); struct tm l; localtime_r(&z, &l);
+  snprintf(b, n, "%02d:%02d", l.tm_hour, l.tm_min);
+  return true;
+}
 void paginaPrincipale() {
   char b[40];
   testata(imp.stanza);
@@ -1328,6 +1342,12 @@ void paginaPrincipale() {
   x = scrivi(SX, 275, F_M, b); if (s.scdOk && est) scrivi(x + 6, 275, F_S, "ppm");
   scrivi(136, 248, F_S, "Air outside");
   scrivi(136, 275, F_M, polveri() ? qualitaFuori() : "--");
+  bool piove;
+  if (quandoPiove(b, sizeof b, piove)) {
+    scrivi(280, 248, F_S, piove ? "Rain until" : "Rain from");
+    scrivi(280, 275, F_M, b);
+    return;
+  }
   scrivi(280, 248, F_S, "Today");
   if (est && s.m.nPrev) intervallo(b, sizeof b, s.m.min, s.m.max); else snprintf(b, sizeof b, "--");
   scrivi(280, 275, F_M, b);
@@ -1726,7 +1746,6 @@ void paginaStanza() {                     // quello che non si sente, e quanto m
   limite(y, 0.8f, "mould from 80%", u >= 79);
 }
 bool pioggiaNo = false;                   // ultima lettura non riuscita
-int etaPioggia() { return s.m.nPioggia ? (int)((adesso() - s.m.inizioPioggia) / 300) : 99; }   // quante barre sono gia' passate
 void paginaPioggia() {                    // prossime 2 ore, una barra ogni 5 minuti
   char b[24];
   testata("Rain", "next 2 hours");
