@@ -23,6 +23,9 @@
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <sys/time.h>
+#include <esp_sntp.h>
+#include <esp_partition.h>
+#include <nvs_flash.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <SensirionI2cScd4x.h>
@@ -31,7 +34,7 @@
 #include "caratteri.h"
 #include "spento.h"
 
-#define VERSIONE "1.4"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
+#define VERSIONE "1.5"                    // da cambiare a ogni pubblicazione: il monitor offre quella diversa dalla sua
 
 // ---------- Collegamenti ----------
 constexpr int PIN_SDA = 42, PIN_SCL = 2;
@@ -46,12 +49,13 @@ constexpr uint8_t ADDR_SCD41 = 0x62;
 GxEPD2_BW<GxEPD2_420_GDEY042T81, GxEPD2_420_GDEY042T81::HEIGHT>
     display(GxEPD2_420_GDEY042T81(PIN_CS, PIN_DC, PIN_RST, PIN_BUSY));
 SensirionI2cScd4x scd41;
+BYPASS_SPIRAM_TEST(true)                 // senza, a ogni risveglio si proverebbero tutti gli 8 MB di memoria esterna, che qui non si usa
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);     // le connessioni cifrate usano molta memoria: margine doppio
 WiFiClient rete;
 PubSubClient mqtt(rete);
 
 // ---------- Memoria che resta durante il sonno ----------
-constexpr uint32_t FIRMA = 0xA1A20012;
+constexpr uint32_t FIRMA = 0xA1A20013;
 constexpr int N_GIORNO = 288;             // 24 ore, un punto ogni 5 minuti
 constexpr int N_SETT = 168;               // 7 giorni, un punto ogni ora
 constexpr int PAGINE = 5, PIOGGIA = 1, FONTI = 4;   // principale, pioggia, 48 ore, aria dentro, aria fuori
@@ -80,7 +84,7 @@ struct Stato {
   bool scdOk, climaOk, shtOk, oraOk, reteOk, spento, avvio, vuota, bloccato, dovEro;   // dovEro: forse e' stato spostato
   Punto giorno[N_GIORNO]; uint16_t nGiorno, iGiorno;   // buffer circolari
   Ora sett[N_SETT]; uint16_t nSett, iSett;
-  uint32_t somma; int32_t sommaT, sommaU; uint16_t picco; uint8_t nSomma, nClima;
+  uint32_t somma; int32_t sommaT, sommaU; uint16_t picco; uint8_t nSomma, nClima, nCo2;
   uint32_t cicloAria;                                   // ultimo ricambio d'aria
   uint32_t cicloCarica;
   float battRif, battMax; uint8_t inCarica, attesaCalore, pcInizio;   // ricarica: calore e percentuale di partenza
@@ -105,6 +109,11 @@ struct Impostazioni {
 };
 constexpr uint32_t FIRMA_IMP = 0xC0F10003;
 RTC_DATA_ATTR Impostazioni imp;
+// Resta anche se il programma si blocca e riparte: dice che cosa stava facendo
+struct Salute { uint32_t firma; uint8_t blocchi, reteKo; bool inRete; uint8_t pause; };   // blocchi: ripartenze di fila senza arrivare al sonno; reteKo: collegamenti falliti di fila
+constexpr uint32_t FIRMA_SALUTE = 0x5A1E0002;
+RTC_NOINIT_ATTR Salute salute;
+constexpr int64_t ORA_MINIMA = 1790000000;   // settembre 2026: prima di questa data l'orologio non e' stato regolato
 static_assert(sizeof(Stato) < 7000, "troppo grande per la memoria RTC");
 
 Punto pg(int i) { return s.giorno[(s.iGiorno + N_GIORNO - s.nGiorno + i) % N_GIORNO]; }  // 0 = piu' vecchio
@@ -125,10 +134,18 @@ bool guida = false;                       // prima schermata dopo l'accensione: 
 bool dietroMenu = false;                  // la pagina fa da sfondo al menu
 volatile uint8_t tocchi = 0;              // pressioni non ancora gestite
 volatile bool giu = true;                 // chi sveglia la scheda e' gia' premuto: non va contato due volte
-void campionaTasto(void* = nullptr) {
-  bool ora = premuto();
-  if (ora && !giu && tocchi < 20) tocchi = tocchi + 1;
-  giu = ora;
+portMUX_TYPE lucchetto = portMUX_INITIALIZER_UNLOCKED;
+void campionaTasto(void* = nullptr) {     // la chiamano l'orologio e attendi(), su due processori diversi: uno alla volta, o un tocco varrebbe due
+  static uint32_t ultimo = 0;
+  portENTER_CRITICAL(&lucchetto);
+  uint32_t adessoMs = millis();
+  if (adessoMs - ultimo >= 8) {           // piu' vicini di cosi' sarebbero i rimbalzi del contatto
+    ultimo = adessoMs;
+    bool ora = premuto();
+    if (ora && !giu && tocchi < 20) tocchi = tocchi + 1;
+    giu = ora;
+  }
+  portEXIT_CRITICAL(&lucchetto);
 }
 void ascoltaTasto() {
   static esp_timer_handle_t timer = nullptr;
@@ -178,7 +195,7 @@ void guardiano(uint32_t secondi) {
   static esp_timer_handle_t timer = nullptr;
   if (!timer) {
     esp_timer_create_args_t a = {};
-    a.callback = [](void*) { esp_restart(); };
+    a.callback = [](void*) { abort(); };   // esp_restart() prima chiuderebbe il Wi-Fi: se e' lui a essersi bloccato, resterebbe li'
     a.name = "guardiano";
     if (esp_timer_create(&a, &timer) != ESP_OK) return;
   }
@@ -279,7 +296,7 @@ bool misuraScd41() {
     if ((tocchi || premuto()) && !s.avvio && !s.bloccato) { inMisura = true; gestisciTasto(); inMisura = false; }
   }
   uint16_t c = 0; float t = 0, h = 0;
-  if (scd41.readMeasurement(c, t, h) != 0 || c == 0) return false;
+  if (scd41.readMeasurement(c, t, h) != 0 || c < 200 || c > 40000) return false;   // fuori scala: lettura sbagliata
   s.co2 = c;
   if (!fresco) { s.temp = t; s.umid = h; s.climaOk = true; }
   return true;
@@ -293,6 +310,30 @@ bool preparaScd41() {                     // solo alla prima accensione
   scd41.setAutomaticSelfCalibrationTarget(CO2_ESTERNA_PPM);
   s.pressInviata = 0;                     // il sensore riparte senza pressione: va ridata
   return misuraScd41();                   // la prima lettura si scarta, ma dice se il sensore risponde
+}
+
+void avviaSensori() {
+  Wire.begin(PIN_SDA, PIN_SCL, 100000);   // lo SCD41 accetta al massimo 100 kHz
+  scd41.begin(Wire, ADDR_SCD41);
+}
+// Un sensore che non risponde piu' spesso e' solo rimasto a meta' di una comunicazione: togliere e ridare corrente lo sblocca
+RTC_DATA_ATTR uint16_t sensoriKo = 0;     // misure di fila con un sensore muto
+// Toglie corrente a schermo e sensori. Prima si abbassano i loro collegamenti: un piedino rimasto alto li alimenterebbe
+// di nascosto, e il monitor "spento" scaricherebbe la batteria
+void togliCorrente() {
+  riposaSchermo();
+  SPI.end();
+  Wire.end();
+  for (int p : {PIN_CS, PIN_DC, PIN_RST, PIN_SCK, PIN_MOSI}) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  pinMode(PIN_SDA, INPUT); pinMode(PIN_SCL, INPUT);
+  digitalWrite(PIN_ALIM, LOW);
+}
+void riavviaSensori() {
+  togliCorrente(); delay(600);
+  digitalWrite(PIN_ALIM, HIGH); delay(1100);
+  avviaSensori();
+  s.parziali = 0;                         // anche lo schermo riparte da zero
+  preparaScd41();
 }
 
 const char* giudizioCo2() {
@@ -315,31 +356,81 @@ float grammi(float t, float ur) { return 216.7f * vapore(t, ur) / (273.15f + t);
 float rugiadaDa(float t, float ur) { float g = logf(vapore(t, ur) / 6.112f); return 243.12f * g / (17.62f - g); }
 
 char risposta[7000];
+bool scarica(const char* url, size_t massimo, const char* da = nullptr, const char* corpo = nullptr);
+long giorni(int a, int m, int g);
+RTC_DATA_ATTR bool regolaOra = false;     // l'orologio va corretto alla prossima connessione
+bool oraVista = false;                    // gia' regolato in questa connessione
+// Ogni risposta porta scritta l'ora del sito, per esempio "Sun, 27 Dec 2026 16:40:12 GMT": l'orologio si corregge da li',
+// senza una richiesta a parte. E' preciso al secondo, che qui basta
+void oraDaRisposta(const char* t) {
+  int g, a, h, m, sec; char mese[4];
+  if (!t || sscanf(t, "%*3s, %d %3s %d %d:%d:%d", &g, mese, &a, &h, &m, &sec) != 6) return;
+  static const char MESI[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char* p = strstr(MESI, mese);
+  if (strlen(mese) != 3 || !p || (p - MESI) % 3 || g < 1 || g > 31 || h > 23 || m > 59 || sec > 60 || h < 0 || m < 0 || sec < 0) return;
+  int64_t vera = (int64_t)giorni(a, (int)(p - MESI) / 3 + 1, g) * 86400 + h * 3600 + m * 60 + sec, diff = vera - adesso();
+  if (vera < ORA_MINIMA || vera > ORA_MINIMA + 20LL * 366 * 86400) return;
+  oraVista = true;
+  s.oraOk = true; regolaOra = false;
+  if (diff > -2 && diff < 2) return;
+  timeval tv = {(time_t)vera, 0};
+  settimeofday(&tv, nullptr);
+  s.prossimo += diff;                     // la prossima misura si sposta insieme all'orologio
+}
+// Una connessione ferma non deve tenere accesa la radio: dopo 3 collegamenti falliti di fila, o 2 minuti in tutto, si rinuncia
+uint32_t inizioRete = 0; uint8_t muti = 0; bool ferma = false;   // ferma: risposta interrotta a meta'
+bool reteInutile() { return muti >= 3 || millis() - inizioRete > 120000; }
+void esitoRete(int cod) { if (cod > 0 && !ferma) muti = 0; else if (muti < 250) muti++; ferma = false; }
+// Legge fino a "vuoi" caratteri e si ferma appena la risposta e' finita. readBytes() a fine risposta aspetterebbe
+// comunque 5 secondi, con la radio accesa. "manca" = caratteri ancora da arrivare, -1 = non dichiarati
+size_t leggi(HTTPClient& h, char* d, size_t vuoi, int& manca, uint32_t pazienza = 5000) {
+  WiFiClient* f = h.getStreamPtr();
+  if (!f) return 0;
+  if (manca >= 0 && (size_t)manca < vuoi) vuoi = manca;
+  size_t k = 0;
+  for (uint32_t t0 = millis(); k < vuoi && !interrotto();) {
+    if (millis() - t0 >= pazienza) { ferma = true; break; }
+    int a = f->available();
+    if (a > 0) {
+      int r = f->read((uint8_t*)d + k, vuoi - k < (size_t)a ? vuoi - k : (size_t)a);
+      if (r > 0) { k += r; t0 = millis(); continue; }
+    } else if (!f->connected() && f->available() <= 0) break;   // chiusa dal sito: e' arrivato tutto
+    delay(2);
+  }
+  if (manca >= 0) manca -= (int)k;
+  return k;
+}
 
 // Mette in "risposta" al piu' "massimo" caratteri. Con "da" salta tutto fino a quella parola:
 // serve per le risposte lunghe, di cui interessa un solo pezzo.
-bool scarica(const char* url, size_t massimo, const char* da = nullptr, const char* corpo = nullptr) {
-  if (interrotto()) return false;
+bool scarica(const char* url, size_t massimo, const char* da, const char* corpo) {
+  risposta[0] = 0;
+  if (interrotto() || reteInutile()) return false;
   WiFiClientSecure c;
   c.setInsecure();                        // dati pubblici: nessuna password viaggia qui
+  c.setHandshakeTimeout(8);               // secondi: di fabbrica sono 120
   HTTPClient h;
   h.useHTTP10(true);                      // risposta semplice, senza blocchi
   h.setConnectTimeout(5000);
   h.setTimeout(5000);
   char ua[90]; snprintf(ua, sizeof ua, "MonitorAria/2.0 %s", imp.email);
   h.setUserAgent(ua);
-  risposta[0] = 0;
   if (!h.begin(c, url)) return false;
   if (corpo) h.addHeader("Content-Type", "application/json");
+  bool ora = !oraVista && strstr(url, "//api.open-meteo.com/");
+  static const char* TESTATE[] = {"Date"};
+  if (ora) h.collectHeaders(TESTATE, 1);
   int cod = corpo ? h.POST((uint8_t*)corpo, strlen(corpo)) : h.GET();
+  if (ora && cod > 0) oraDaRisposta(h.header("Date").c_str());
+  ferma = false;
   size_t n = 0;
   if (cod == 200) {
     if (massimo > sizeof risposta - 1) massimo = sizeof risposta - 1;
-    WiFiClient* f = h.getStreamPtr();
+    int manca = h.getSize();
     uint32_t t0 = millis();
     size_t limite = da ? 1024 : massimo;
     while (n < limite && millis() - t0 < 10000 && !interrotto()) {
-      size_t k = f->readBytes(risposta + n, limite - n < 512 ? limite - n : 512);
+      size_t k = leggi(h, risposta + n, limite - n < 512 ? limite - n : 512, manca);
       if (!k) break;
       n += k;
       if (!da) continue;
@@ -351,6 +442,7 @@ bool scarica(const char* url, size_t massimo, const char* da = nullptr, const ch
     if (da) n = 0;                        // parola non trovata
   }
   risposta[n] = 0;
+  esitoRete(cod);
   h.end();
   LOG("%d, %u byte: %.60s\n", cod, (unsigned)n, url);
   return n > 20;
@@ -359,23 +451,27 @@ bool scarica(const char* url, size_t massimo, const char* da = nullptr, const ch
 // Legge una risposta lunga un elemento alla volta: ogni elemento comincia con "segno" e viene
 // passato a "esamina" all'inizio di "risposta". Serve per scegliere la stazione piu' vicina.
 bool perOgni(const char* url, const char* segno, void (*esamina)()) {
+  risposta[0] = 0;
+  if (reteInutile()) return false;
   WiFiClientSecure c;
   c.setInsecure();
+  c.setHandshakeTimeout(8);
   HTTPClient h;
   h.useHTTP10(true);
   h.setConnectTimeout(5000);
   h.setTimeout(5000);
   h.setUserAgent("MonitorAria/2.0");
-  risposta[0] = 0;
   if (!h.begin(c, url)) return false;
   const size_t L = strlen(segno);
   size_t n = 0; int trovati = 0;
-  if (h.GET() == 200) {
-    WiFiClient* f = h.getStreamPtr();
+  int cod = h.GET();
+  ferma = false;
+  if (cod == 200) {
+    int manca = h.getSize();
     uint32_t t0 = millis();
     bool fine = false;
     while (!fine && millis() - t0 < 20000) {
-      size_t k = n < 6000 ? f->readBytes(risposta + n, 512) : 0;
+      size_t k = n < 6000 ? leggi(h, risposta + n, 512, manca) : 0;
       if (!k && n < 6000) fine = true;
       n += k; risposta[n] = 0;
       char* q = strstr(risposta, segno);
@@ -391,6 +487,7 @@ bool perOgni(const char* url, const char* segno, void (*esamina)()) {
       }
     }
   }
+  esitoRete(cod);
   h.end();
   LOG("%d elementi: %.60s\n", trovati, url);
   return trovati > 0;
@@ -622,22 +719,34 @@ Lettura leggiMetNorway() {                // chiede un contatto a chi usa il ser
   return {true, t, vapore(t, u)};
 }
 
-bool centralina(const char* sostanza, float& v) {
-  char url[190];
-  snprintf(url, sizeof url, "https://api.luchtmeetnet.nl/open_api/stations/%s/measurements?page=1&order=timestamp_measured&order_direction=desc&formula=%s",
-           imp.aria, sostanza);
-  const char* D = "\"data\":";
-  if (!scarica(url, 1500) || !numero(dopo(D, "\"value\":"), -20, 2000, v)) return false;
-  if (s.oraOk && minutiFa(dopo(D, "\"timestamp_measured\":"), true) > 360) return false;
-  if (v < 0) v = 0;                       // vicino allo zero lo strumento puo' dare valori negativi
-  return true;
+// Una richiesta sola: le ultime 50 misure della centralina, dalla piu' recente. Di ogni sostanza vale la prima che si incontra
+void centralina(const char* const* sostanze, float* v) {
+  char url[150];
+  snprintf(url, sizeof url, "https://api.luchtmeetnet.nl/open_api/stations/%s/measurements?page=1&order=timestamp_measured&order_direction=desc", imp.aria);
+  if (!scarica(url, 6900)) return;
+  char* p = strstr(risposta, "\"data\":");
+  while (p && (p = strchr(p, '{'))) {
+    char* fine = strchr(p, '}');
+    if (!fine) break;                     // ultima misura arrivata a meta'
+    *fine = 0;
+    const char* f = strstr(p, "\"formula\":"); const char* q = strstr(p, "\"value\":"); const char* t = strstr(p, "\"timestamp_measured\":");
+    char nome[8]; float x;
+    if (f && (f = strchr(f + 10, '"'))) {
+      copiaFinoA(nome, sizeof nome, f + 1, '"');
+      for (int i = 0; i < 4; i++)
+        if (v[i] != v[i] && !strcmp(nome, sostanze[i]) && q && numero(q + 8, -20, 2000, x) && (!s.oraOk || (t && minutiFa(t + 21, true) <= 360)))
+          v[i] = x < 0 ? 0 : x;           // vicino allo zero lo strumento puo' dare valori negativi
+    }
+    p = fine + 1;
+  }
 }
 void leggiPolveri() {                     // misure della centralina; quello che non misura lo da' il modello europeo CAMS
   static const char* const F[] = {"PM25", "PM10", "NO2", "O3"};
   static const char* const K[] = {"\"pm2_5\":", "\"pm10\":", "\"nitrogen_dioxide\":", "\"ozone\":"};
   float v[4] = {NAN, NAN, NAN, NAN};
-  bool tutti = strlen(imp.aria);
-  for (int i = 0; i < 4 && strlen(imp.aria); i++) if (!centralina(F[i], v[i])) { v[i] = NAN; tutti = false; }
+  if (strlen(imp.aria)) centralina(F, v);
+  bool tutti = true;
+  for (float x : v) if (x != x) tutti = false;
   if (!tutti && !interrotto()) {
     char url[210];
     snprintf(url, sizeof url, "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.2f&longitude=%.2f&current=pm2_5,pm10,nitrogen_dioxide,ozone", imp.lat, imp.lon);
@@ -743,7 +852,7 @@ float fuoriOra() {
 // ---------- Notte ----------
 // Nessuno guarda: lo schermo resta fermo e il meteo si legge una volta sola. Le misure continuano ogni 5 minuti
 // Un tocco la sospende per mezz'ora: chi usa il monitor lo trova come di giorno
-RTC_DATA_ATTR bool eraNotte = false, regolaOra = false;   // regolaOra: l'orologio va corretto alla prossima connessione
+RTC_DATA_ATTR bool eraNotte = false;
 RTC_DATA_ATTR int64_t svegliFino = 0;
 bool notte() {
   if (!s.oraOk || NOTTE_DALLE == NOTTE_ALLE) return false;
@@ -812,6 +921,7 @@ bool aspettaRete(uint32_t ms) {
   return WiFi.status() == WL_CONNECTED;
 }
 bool connetti() {
+  inizioRete = millis(); muti = 0; oraVista = false;
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   if (router.canale && !strcmp(router.ssid, imp.ssid)) {
@@ -863,11 +973,16 @@ bool cambiaRete() {
   return false;
 }
 
-void sincronizzaOra() {
-  configTzTime(fusoTesto, "europe.pool.ntp.org", "pool.ntp.org");
-  struct tm t;
+void sincronizzaOra() {                   // solo se Open-Meteo non l'ha data
   int64_t prima = adesso();
-  if (getLocalTime(&t, 5000)) { s.oraOk = true; regolaOra = false; s.prossimo += adesso() - prima; }
+  uint32_t t0 = millis();
+  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+  configTzTime(fusoTesto, "europe.pool.ntp.org", "pool.ntp.org");
+  // Si aspetta la risposta vera: guardare solo se l'ora e' plausibile direbbe di si' anche con l'orologio che va avanti da ieri
+  while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED) { if (millis() - t0 > 9000) return; delay(20); }   // prima di chiedere aspetta da solo fino a 5 secondi
+  if (adesso() < ORA_MINIMA) return;
+  s.prossimo += adesso() - prima - (millis() - t0) / 1000;   // la prossima misura si sposta insieme all'orologio
+  s.oraOk = true; regolaOra = false;
 }
 
 void annuncia(const char* id, const char* nome, const char* unita, const char* classe) {
@@ -900,12 +1015,20 @@ void inviaMqtt() {
   mqtt.disconnect();
 }
 
-void usaRete() {
-  if (strlen(imp.ssid) == 0) return;
+// Router spento o senza internet: ogni tentativo costa quasi come un'ora di misure, quindi si diradano: 30 minuti, poi 1 ora, poi 2
+bool retePausa() {
+  int passo = salute.reteKo < 2 ? 1 : salute.reteKo < 5 ? 2 : 4;
+  return s.ciclo / WIFI_OGNI_CICLI % passo != 0;
+}
+bool radioRischiosa() { return !s.inCarica && s.batt > 2.5f && s.batt < 3.45f; }   // quasi scarica: il Wi-Fi potrebbe spegnere la scheda
+void usaRete(bool subito = false) {       // subito: non conta la pausa dopo i tentativi falliti
+  if (strlen(imp.ssid) == 0 || radioRischiosa()) return;
   // Senza Home Assistant la mezz'ora serve solo a ritentare un meteo mancato: se il dato e' fresco si risparmia batteria
   if (!s.dovEro && !strlen(MQTT_HOST) && s.reteOk && s.oraOk && s.ciclo % METEO_OGNI_CICLI && s.m.nFonti && adesso() - s.m.quando < 45 * 60) return;
   if (!s.dovEro && !strlen(MQTT_HOST) && tuttiDormono() && s.m.nFonti && adesso() - s.m.quando < 225 * 60) return;
+  if (!subito && retePausa()) return;
   velocita(VELOCE);
+  salute.inRete = true;
   s.reteOk = connetti() || cambiaRete();
   if (s.reteOk) {
     if (s.dovEro) {                       // riacceso o passato a un'altra rete: il posto puo' essere cambiato
@@ -914,30 +1037,35 @@ void usaRete() {
       salvaImpostazioni();
       s.dovEro = false;
     }
-    if (s.ciclo % 288 == 0) regolaOra = true;
-    if (!s.oraOk || regolaOra) sincronizzaOra();
     if (s.ciclo % METEO_OGNI_CICLI == 0 || !esterno() || adesso() - s.m.quando >= 45 * 60) aggiornaMeteo();
+    if (!oraVista && (!s.oraOk || regolaOra || s.ciclo % 288 == 0)) sincronizzaOra();
     if (strlen(MQTT_HOST)) inviaMqtt();
   } else LOG("Wi-Fi: non connesso\n");
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
+  salute.inRete = false;
+  if (s.reteOk && (strlen(MQTT_HOST) || adesso() - s.m.quando < 3600)) salute.reteKo = 0;
+  else if (salute.reteKo < 250) salute.reteKo++;
   if (!inUso) velocita(LENTO);
 }
 
 // Di notte il meteo riposa: se qualcuno tocca il pulsante e il dato ha piu' di un'ora, si aggiorna in quel momento.
 // Se intanto arriva un altro tocco ci si ferma, si risponde e si riprova alla prossima pausa
-bool meteoVecchio() { return notte() && strlen(imp.ssid) && !imp.cerca && adesso() - s.m.quando > 3600; }
+bool meteoVecchio() { return notte() && !radioRischiosa() && strlen(imp.ssid) && !imp.cerca && adesso() - s.m.quando > 3600; }
 bool alTocco(bool soloPioggia) {           // true = dati nuovi
   riposaSchermo();
   velocita(VELOCE);
   const Meteo prima = s.m;
   cede = true;
+  salute.inRete = true;
   bool ok = connetti();
+  if (ok) salute.reteKo = 0; else if (!soloPioggia && !interrotto() && salute.reteKo < 250) salute.reteKo++;
   if (ok) { if (soloPioggia) ok = leggiPioggia(); else aggiornaMeteo(); }
   if (interrotto()) { s.m = prima; ok = false; }   // letto a meta': si tiene quello di prima
   cede = false;
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
+  salute.inRete = false;
   if (!inUso) velocita(LENTO);
   return ok && (soloPioggia || s.m.quando != prima.quando);
 }
@@ -972,10 +1100,17 @@ void scriviDx(int x, int y, const Font& f, const char* t, bool bianco = false) {
 void scriviC(int x, int y, const Font& f, const char* t, bool bianco = false) { scrivi(x - larghezza(f, t) / 2, y, f, t, bianco); }
 
 // ---------- Memoria permanente ----------
+// Lo storico ha una zona sua, separata dalle impostazioni: li' c'e' sempre posto, e se si rovina si perde solo lui
+bool apriStorico(Preferences& p, bool sola) {
+  const char* Z = "storia";
+  if (!esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, Z)) return p.begin("aria", sola);
+  if (p.begin("aria", sola, Z)) return true;
+  return !sola && nvs_flash_erase_partition(Z) == ESP_OK && p.begin("aria", false, Z);   // illeggibile: si ricomincia da vuota
+}
 void salvaStorico() {                     // flash interna: resta anche senza batteria
   s.salvato = s.oraOk ? adesso() : 0;
   Preferences p;
-  if (!p.begin("aria", false)) return;
+  if (!apriStorico(p, false)) return;
   if (p.putBytes("stato", &s, sizeof s) != sizeof s) LOG("Salvataggio non riuscito\n");
   p.end();
 }
@@ -991,11 +1126,11 @@ void aggiungiOra(Ora v) {
 
 bool recuperaStorico() {                  // solo dopo un'accensione da zero
   Preferences p;
-  if (!p.begin("aria", true)) return false;
+  if (!apriStorico(p, true)) return false;
   bool ok = p.getBytesLength("stato") == sizeof s && p.getBytes("stato", &s, sizeof s) == sizeof s && s.firma == FIRMA;
   p.end();
-  if (!ok || s.iGiorno >= N_GIORNO || s.nGiorno > N_GIORNO || s.iSett >= N_SETT || s.nSett > N_SETT) return false;
-  s.oraOk = s.reteOk = false;
+  if (!ok || s.iGiorno >= N_GIORNO || s.nGiorno > N_GIORNO || s.iSett >= N_SETT || s.nSett > N_SETT || s.nSomma >= 12) return false;
+  s.reteOk = false;
   s.pagina = s.cicliPagina = s.parziali = s.cicliDaDisegno = 0;
   s.prossimo = 0;
   return true;
@@ -1226,7 +1361,7 @@ Consiglio consiglia() {
     else di("Humid", "It is no drier outside");
   } else if (umido) di("Humid", muffa ? "Mould risk above 65%%" : "Above 70%%");
   else if (est && caldo) {
-    int fresca = -1, salto = s.m.nPrev ? (int)((adesso() - s.m.inizio) / 3600) : 24;   // prima ora con almeno 2 gradi in meno
+    int fresca = -1, salto = s.m.nPrev ? std::max(0, (int)((adesso() - s.m.inizio) / 3600)) : 24;   // prima ora con almeno 2 gradi in meno
     for (int i = salto + 1; i < 24 && fresca < 0; i++) if (s.m.prev[i] / 10.0f < s.temp - 2) fresca = (s.m.ora0 + i) % 24;
     if (d >= -1.5f && fresca >= 0) di(d > 0.5f ? "Keep closed" : "Warm", "Open to cool from %02.0f:00", fresca);
     else if (d < -1.5f && !smog) di("Open to cool", "%.1f° cooler outside", -d);
@@ -1518,7 +1653,7 @@ void paginaUmidita() {
 void paginaFuori() {                      // prossime 48 ore: temperatura con la sua incertezza, pioggia, vento
   char b[40];
   testata("Next 48 hours");
-  int salto = s.m.nPrev ? (int)(adesso() / 3600 - s.m.inizio / 3600) : ORE, n = ORE - salto;
+  int salto = s.m.nPrev ? std::max(0, (int)(adesso() / 3600 - s.m.inizio / 3600)) : ORE, n = ORE - salto;
   if (!esterno() || n < 12) { scriviC(200, 150, F_S, strlen(imp.ssid) ? "Waiting for outdoor data" : "Set up Wi-Fi: hold 1 s, then Wi-Fi setup"); return; }
   const int x0 = SX + 28, w = DX - x0, y0 = 50, h = 84, base = 172;
   int df = (int)(adesso() / 3600 - s.m.oraFascia), nf = df >= 0 && df < 12 ? ORE - df : 0;      // fascia: quante ore restano
@@ -1935,24 +2070,26 @@ void calibra() {
 
 // ---------- Storico ----------
 void aggiornaStorico() {
-  if (!s.scdOk) return;
   int16_t t10 = (int16_t)lroundf(s.temp * 10); uint8_t ur = (uint8_t)lroundf(s.umid);
   bool caldo = s.inCarica || s.attesaCalore;   // in carica e nell'ora dopo il clima non si registra
   if (caldo) { t10 = 0; ur = SENZA_CLIMA; }
   bool est = esterno();
   float te = est ? fuoriOra() : 0;
   int16_t te10 = (int16_t)lroundf(te * 10); uint8_t ue = est ? (uint8_t)lroundf(umiditaDa(te, vapore(s.m.t, s.m.ur))) : SENZA_CLIMA;
-  aggiungiPunto({s.co2, t10, te10, ur, ue});
-  cercaRicambio();
-  s.somma += s.co2;
-  if (!caldo) { s.sommaT += t10; s.sommaU += ur; s.nClima++; }
-  if (s.co2 > s.picco) s.picco = s.co2;
+  if (!s.scdOk) aggiungiPunto({0, 0, 0, 0, SENZA_CLIMA});   // misura mancata: resta un buco, senza spostare il resto del grafico
+  else {
+    aggiungiPunto({s.co2, t10, te10, ur, ue});
+    cercaRicambio();
+    s.somma += s.co2; s.nCo2++;
+    if (!caldo) { s.sommaT += t10; s.sommaU += ur; s.nClima++; }
+    if (s.co2 > s.picco) s.picco = s.co2;
+  }
   if (++s.nSomma < 12) return;            // ogni ora
   int k = s.nClima;                       // bastano 6 misure buone su 12
   bool ok = k >= 6;
-  aggiungiOra({(uint16_t)(s.somma / 12), s.picco, (int16_t)(ok ? s.sommaT / k : 0), te10,
+  aggiungiOra({(uint16_t)(s.nCo2 ? s.somma / s.nCo2 : 0), s.picco, (int16_t)(ok ? s.sommaT / k : 0), te10,
                ok ? (uint8_t)(s.sommaU / k) : SENZA_CLIMA, ue});
-  s.somma = 0; s.sommaT = s.sommaU = 0; s.picco = 0; s.nSomma = s.nClima = 0;
+  s.somma = 0; s.sommaT = s.sommaU = 0; s.picco = 0; s.nSomma = s.nClima = s.nCo2 = 0;
   salvaStorico();
 }
 
@@ -1966,6 +2103,7 @@ void controllaCarica() {                  // tensione risalita = batteria ricari
     s.inCarica++;
     if (s.batt < s.battMax - 0.02f || s.inCarica > 120) {   // staccato, oppure 10 ore: carica finita
       s.inCarica = 0; s.attesaCalore = 12; s.battRif = s.batt;
+      s.battCarica = s.batt; s.cicloCarica = s.ciclo;       // i giorni rimasti si contano da qui, anche dopo una ricarica parziale
     }
   } else if (s.batt > s.battRif + 0.04f) {
     s.inCarica = 1; s.battMax = s.batt; s.attesaCalore = 0; s.pcInizio = percentuale(s.battRif);
@@ -2259,6 +2397,7 @@ bool apri(HTTPClient& h, WiFiClientSecure& c, const char* file) {
   char url[120];
   snprintf(url, sizeof url, "%s%s", AGGIORNAMENTI, file);
   c.useBuiltinCACertBundle();
+  c.setHandshakeTimeout(15);
   h.useHTTP10(true);
   h.setConnectTimeout(8000);
   h.setTimeout(8000);
@@ -2276,7 +2415,7 @@ bool leggiVersione() {                    // versione.txt: aria, versione, byte,
   char b[12] = "";
   if (!apri(h, c, "versione.txt")) { h.end(); return false; }
   int n = h.getSize();
-  size_t k = n > 0 ? h.getStreamPtr()->readBytes(risposta, n < 300 ? n : 300) : 0;
+  size_t k = n > 0 ? leggi(h, risposta, 300, n) : 0;
   risposta[k] = 0;
   h.end();
   const char* p = risposta;
@@ -2307,9 +2446,10 @@ const char* installa() {                  // nullptr = riuscito, altrimenti il m
   const char* errore = nullptr;
   size_t fatti = 0, marca = 0;
   uint32_t t0 = millis();
+  int resta = (int)aggByte;
   while (fatti < aggByte && !errore) {
     size_t manca = aggByte - fatti;
-    size_t n = h.getStreamPtr()->readBytes((char*)pezzo, manca < sizeof pezzo ? manca : sizeof pezzo);
+    size_t n = leggi(h, (char*)pezzo, manca < sizeof pezzo ? manca : sizeof pezzo, resta, 10000);
     if (!n || millis() - t0 > 200000) errore = "Download interrupted. Try again";
     else if (!fatti && !fileGiusto(pezzo, n)) errore = "The update is not valid";
     else if (Update.write(pezzo, n) != n) errore = "Could not save the update";
@@ -2362,6 +2502,7 @@ void aggiorna() {
   uint32_t qui = parteInUso();
   if (p.begin("aria", false)) { p.putBytes("agg", &qui, sizeof qui); p.end(); }
   riposaSchermo();
+  salute.firma = 0;                       // riavvio voluto: non e' un blocco
   gpio_hold_en((gpio_num_t)PIN_ALIM);     // il sensore resta alimentato anche durante il riavvio
   esp_restart();
 }
@@ -2403,7 +2544,8 @@ void saluta() {
 }
 void restaSpento() {                      // solo il pulsante puo' svegliarlo
   conferma();
-  digitalWrite(PIN_ALIM, LOW);            // toglie corrente a schermo e sensore
+  salute.blocchi = salute.pause = 0;
+  togliCorrente();
   gpio_hold_en((gpio_num_t)PIN_ALIM);
   gpio_deep_sleep_hold_en();
   rtc_gpio_pullup_en((gpio_num_t)PIN_TASTO);
@@ -2561,7 +2703,7 @@ void gestisciTasto(bool sveglia) {        // resta attento per 20 secondi; svegl
       else { tocchi = 0; ultimo = millis(); continue; }
     }
     s.cicliPagina = 0;
-    if (reteNuova) { reteNuova = false; riposaSchermo(); usaRete(); }        // rete appena configurata
+    if (reteNuova) { reteNuova = false; salute.reteKo = 0; riposaSchermo(); usaRete(true); }        // rete appena configurata
     disegna();
     if (s.bloccato) break;
     ultimo = millis();
@@ -2573,6 +2715,7 @@ void gestisciTasto(bool sveglia) {        // resta attento per 20 secondi; svegl
 
 void sonnoProfondo(uint64_t secondi) {
   conferma();
+  salute.blocchi = salute.pause = 0;      // arrivato in fondo
   // Il sensore resta alimentato: serve alla sua autocalibrazione
   gpio_hold_en((gpio_num_t)PIN_ALIM);
   gpio_deep_sleep_hold_en();
@@ -2615,45 +2758,79 @@ void setup() {
     s.avvio = s.dovEro = true;
     daTasto = false;
   }
+#if !DIAGNOSTICA
+  pinMode(43, INPUT); pinMode(44, INPUT);   // seriale: va al convertitore USB, che a batteria e' spento e non deve ricevere corrente da qui
+#endif
   pinMode(PIN_ALIM, OUTPUT);
+#if !DIAGNOSTICA
+  if (s.firma == FIRMA && s.vuota) {      // ancora scarica: si guarda la tensione senza accendere schermo e sensori
+    s.batt = leggiBatteria();
+    if (s.batt > 2.5f && s.batt < 3.6f) { digitalWrite(PIN_ALIM, LOW); sonnoProfondo(900); }
+  }
+#endif
   digitalWrite(PIN_ALIM, HIGH);           // prima si imposta, poi si sblocca il piedino
   gpio_hold_dis((gpio_num_t)PIN_ALIM);
   gpio_deep_sleep_hold_dis();
 #if DIAGNOSTICA
   Serial.begin(115200); delay(1500);
 #endif
-  Wire.begin(PIN_SDA, PIN_SCL, 100000);   // lo SCD41 accetta al massimo 100 kHz
-  scd41.begin(Wire, ADDR_SCD41);
+  avviaSensori();
 
   bool prima = s.firma != FIRMA;
-  bool recuperato = false;
+  bool recuperato = false, bloccata = false;
+  if (prima) {                            // accensione vera, oppure ripartenza dopo un blocco
+    int perche = esp_reset_reason();
+    if (salute.firma != FIRMA_SALUTE || perche == ESP_RST_POWERON) salute = {FIRMA_SALUTE, 0, 0, false, 0};
+    else bloccata = perche == ESP_RST_SW || perche == ESP_RST_PANIC || perche == ESP_RST_INT_WDT || perche == ESP_RST_TASK_WDT ||
+                    perche == ESP_RST_WDT || perche == ESP_RST_BROWNOUT;
+    if (bloccata) { salute.blocchi++; if (salute.inRete && salute.reteKo < 240) salute.reteKo += 2; }   // si e' fermato durante la rete: piu' cautela
+    salute.inRete = false;
+#if !DIAGNOSTICA
+    if (salute.blocchi >= 6) {            // non riesce a ripartire: pause di 1, 6 e poi 24 ore, invece di scaricare la batteria riprovando
+      uint32_t ore = salute.pause == 0 ? 1 : salute.pause == 1 ? 6 : 24;
+      salute.blocchi = 3; if (salute.pause < 2) salute.pause++;
+      togliCorrente();
+      gpio_hold_en((gpio_num_t)PIN_ALIM);
+      gpio_deep_sleep_hold_en();
+      esp_sleep_enable_timer_wakeup(ore * 3600 * 1000000ULL);
+      esp_deep_sleep_start();
+    }
+#endif
+  }
   if (prima) {
     caricaImpostazioni();
-    recuperato = recuperaStorico();
+    recuperato = (salute.blocchi < 3 || esp_reset_reason() == ESP_RST_BROWNOUT) && recuperaStorico();   // dopo 3 blocchi di fila la causa potrebbe essere lo storico: si riparte senza
     if (!recuperato) { memset(&s, 0, sizeof s); s.firma = FIRMA; }
+    s.oraOk = adesso() > ORA_MINIMA;      // dopo un blocco l'orologio e' ancora giusto
     s.spento = false;
     s.avvio = true;
   }
   int esito = prima ? esitoAggiornamento() : 0;
   applicaFuso();
   s.batt = leggiBatteria();
+  if (s.batt < 3.4f) { delay(30); s.batt = fmaxf(s.batt, leggiBatteria()); }   // una lettura sola non basta per fermare tutto
 
-  if (s.batt > 2.5f && s.batt < 3.35f) {  // batteria quasi scarica: si avvisa una volta, poi si controlla ogni 15 minuti
+  // Batteria quasi scarica: si avvisa una volta, poi si controlla ogni 15 minuti. A riposo la tensione risale da sola:
+  // si riparte solo quando e' stata ricaricata davvero, altrimenti si accenderebbe e spegnerebbe di continuo
+  if (s.batt > 2.5f && s.batt < (s.vuota ? 3.6f : 3.35f)) {
     if (!s.vuota) {
       if (!prima) salvaStorico();
       s.parziali = 0;                     // resta a lungo: disegno completo
       disegna("Battery low: charge via USB-C");
-      s.vuota = true;
+      s.vuota = s.avvio = true;           // quando riparte, il sensore va preparato come alla prima accensione
     }
 #if !DIAGNOSTICA
+    togliCorrente();                      // il sensore spento lascia alla batteria la poca carica rimasta
     sonnoProfondo(900);
 #endif
   }
+  bool ricaricato = s.vuota;
+  if (ricaricato) s.battRif = 3.4f;       // risalita da scarica: e' in carica
   s.vuota = false;
   bool avvio = s.avvio;                   // appena acceso, oppure ricaricato dopo la batteria scarica
   if (avvio) {
     delay(1000);                          // tempo di accensione dello SCD41
-    if (!riacceso && strlen(imp.ssid) == 0) { portale(); velocita(LENTO); }   // prima accensione: si configura dal telefono
+    if (!riacceso && !ricaricato && strlen(imp.ssid) == 0) { portale(); velocita(LENTO); }   // prima accensione: si configura dal telefono
     sveglia(esito > 0 ? "Update installed" : esito < 0 ? "Old version restored" : "Waking up", true);
     if (esito) delay(2500);
     svegliaAria = preparaScd41();         // ha risposto: da qui in poi e' nero
@@ -2665,9 +2842,12 @@ void setup() {
     s.avvio = false;
     rilascia();
     tocchi = 0;                           // la pressione che ha acceso il monitor non cambia schermata
-    if (riacceso) segnaInterruzione();
+    if (riacceso || ricaricato) segnaInterruzione();
     if (recuperato) {
-      if (strlen(imp.ssid) && connetti()) sincronizzaOra();   // serve per sapere quanto e' stato spento
+      if (!s.oraOk && strlen(imp.ssid) && connetti()) {   // serve per sapere quanto e' stato spento
+        scarica("https://api.open-meteo.com/v1/forecast?latitude=52&longitude=5&current=is_day", 600);
+        if (!oraVista) sincronizzaOra();
+      }
       WiFi.disconnect(true);
       WiFi.mode(WIFI_OFF);
       segnaInterruzione();
@@ -2681,21 +2861,23 @@ void setup() {
 
   s.prossimo = adesso() + CICLO_SECONDI;
   s.scdOk = misuraScd41();
+  if (s.scdOk && s.shtOk) sensoriKo = 0;
+  else if (++sensoriKo == 3 || sensoriKo % (s.scdOk ? 576 : 36) == 0) { riavviaSensori(); s.scdOk = misuraScd41(); }   // dopo 15 minuti, poi ogni 3 ore. Se manca solo lo SHT45 ogni 2 giorni: senza corrente lo SCD41 perde la sua taratura
   controllaCarica();
   LOG("CO2 %u  T %.1f  UR %.0f  batt %.2f\n", s.co2, s.temp, s.umid, s.batt);
   aggiornaStorico();
 
-  bool dopoBlocco = avvio && !esito && esp_reset_reason() == ESP_RST_SW;   // la rete aspetta il giro successivo: potrebbe essere la causa
+  bool dopoBlocco = avvio && !esito && bloccata;   // la rete aspetta il giro successivo: potrebbe essere la causa
   bool mattina = eraNotte && !notte();    // si ricomincia con ora e meteo freschi
   if (mattina) regolaOra = true;
-  if ((avvio && !dopoBlocco) || (!avvio && (mattina || s.ciclo % WIFI_OGNI_CICLI == 0))) usaRete();
+  if ((avvio && !dopoBlocco) || (!avvio && (mattina || s.ciclo % WIFI_OGNI_CICLI == 0))) usaRete(avvio || mattina);
   if (avvio && !dopoBlocco && strlen(imp.ssid)) {
     svegliaAria = s.scdOk;
     svegliaRete = s.reteOk;
     sveglia(!s.scdOk ? "CO₂ sensor not responding" : s.reteOk ? "Ready" : "Wi-Fi not reachable");
     delay(s.reteOk ? 700 : 2000);
   }
-  if (!tuttiDormono() && meteoVecchio()) alTocco(false);   // tocco arrivato durante la misura, o rete assente poco fa
+  if (!tuttiDormono() && meteoVecchio() && !retePausa()) alTocco(false);   // tocco arrivato durante la misura, o rete assente poco fa
   eraNotte = notte();
   bool buio = tuttiDormono();
   if (mattina) s.parziali = 0;            // schermo ripulito prima che qualcuno lo guardi

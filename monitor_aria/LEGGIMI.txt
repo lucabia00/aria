@@ -128,7 +128,7 @@ PRESSIONE: ogni ora lo SCD41 riceve la pressione dell'aria da Open-Meteo,
 perche' la CO2 letta cambia di circa l'1% ogni 10 hPa. Se manca da
 6 ore si usa quella tipica per l'altitudine.
 
-STATO: versione 1.4. Cinque pagine: principale, pioggia nelle 2 ore,
+STATO: versione 1.5. Cinque pagine: principale, pioggia nelle 2 ore,
 prossime 48 ore, aria dentro, aria fuori. Lo storico e' nel menu, voce
 History: temperatura, umidita' e CO2, ognuna a 24 ore e a 7 giorni.
 GitHub la compila con le librerie vere a ogni modifica. Il comportamento

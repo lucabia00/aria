@@ -19,6 +19,7 @@ prove = {
     "prima meta' a 0x10000": voci.get("app0", (0, 0)) == (0x10000, 0x300000),
     "seconda meta' uguale": voci.get("app1", (0, 0)) == (0x310000, 0x300000),
     "otadata a 0xe000": voci.get("otadata", (0, 0))[0] == 0xE000,
+    "zona per lo storico": voci.get("storia", (0, 0)) == (0x610000, 0x40000),
     "boot_app0": len(open(boot, "rb").read()) == 0x2000,
 }
 for nome, ok in prove.items():
